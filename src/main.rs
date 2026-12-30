@@ -5,6 +5,7 @@ mod display;
 mod editor;
 mod mixer;
 mod panel;
+mod startup;
 use buffer::Clip;
 use capture::Recorder;
 use eframe::egui::{self, ViewportCommand as V};
@@ -62,13 +63,29 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let s: Self = serde_json::from_slice(&data)?;
+        if s.quick > 3 || !s.fps.iter().all(|f| [30, 60].contains(f)) || !(16..=32).contains(&s.qp)
+        {
+            return Err(std::io::Error::other("Некорректные параметры записи"));
+        }
+        Ok(s)
+    }
+
     fn save(&self) -> std::io::Result<()> {
         let path = prefs();
         std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)
+        startup::replace(&path, &serde_json::to_vec_pretty(self)?)
     }
 }
 enum Event {
+    HideStartup,
+    Show,
     Hot(u32),
     Toggle,
     Pause,
@@ -78,6 +95,8 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    startup_enabled: bool,
+    hide_after_paint: bool,
     context: egui::Context,
     editor: editor::Editor,
     engine: Option<audio::Engine>,
@@ -183,17 +202,42 @@ impl App {
         let cfg: Settings = if smoke.is_some() {
             Settings::default()
         } else {
-            std::fs::read(prefs())
-                .ok()
-                .and_then(|v| serde_json::from_slice(&v).ok())
-                .filter(|s: &Settings| {
-                    s.quick <= 3
-                        && s.fps.iter().all(|f| [30, 60].contains(f))
-                        && (16..=32).contains(&s.qp)
-                })
-                .unwrap_or_default()
+            match Settings::load(&prefs()) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    status = format!("Ошибка настроек • запись приостановлена: {e}");
+                    Settings {
+                        paused: true,
+                        ..Default::default()
+                    }
+                }
+            }
         };
+        let tray_mode = std::env::args().any(|a| a == "--tray");
+        if smoke.is_none() {
+            startup::listen(ctx.clone(), tx.clone());
+        }
+        if tray_mode
+            && smoke.is_some()
+            && let RawWindowHandle::Win32(w) = cc.window_handle()?.as_raw()
+        {
+            let h = w.hwnd.get();
+            let t = tx.clone();
+            let c = ctx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1150));
+                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) }
+                    != 0
+                {
+                    std::process::exit(12)
+                }
+                post(&c, &t, Event::Show);
+            });
+        }
+        let startup_enabled = startup::enabled().unwrap_or(false);
         let mut a = Self {
+            startup_enabled,
+            hide_after_paint: tray_mode,
             context: ctx.clone(),
             editor: Default::default(),
             layout: display::detect(),
@@ -210,7 +254,7 @@ impl App {
             start: 0,
             end: 0,
             available: 0,
-            visible: true,
+            visible: !tray_mode,
             settings: false,
             engine: None,
             pinned: Default::default(),
@@ -463,13 +507,14 @@ impl App {
         });
     }
     fn toggle(&mut self, ctx: &egui::Context) {
+        self.hide_after_paint = false;
         self.visible = !self.visible;
         if self.visible {
             self.layout = display::detect();
         }
         if self.visible {
             self.freeze();
-            self.follow = self.available == 0;
+            self.follow = self.available == 0 || self.smoke.is_some();
         } else {
             self.clear()
         }
@@ -490,6 +535,19 @@ impl eframe::App for App {
                         self.pause()
                     } else if self.extra[1].is_some_and(|h| h.id() == id) {
                         self.save(ctx, true)
+                    }
+                }
+                Event::HideStartup => {
+                    if !self.visible {
+                        ctx.send_viewport_cmd(V::Visible(false))
+                    }
+                }
+                Event::Show => {
+                    self.hide_after_paint = false;
+                    if !self.visible {
+                        self.toggle(ctx)
+                    } else {
+                        ctx.send_viewport_cmd(V::Focus)
                     }
                 }
                 Event::Toggle => self.toggle(ctx),
@@ -612,15 +670,40 @@ impl eframe::App for App {
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.panel(ui)
+        if self.hide_after_paint {
+            self.hide_after_paint = false;
+            let c = ui.ctx().clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                post(&c, &tx, Event::HideStartup);
+            });
+            return;
+        }
+        if self.visible {
+            self.panel(ui)
+        }
     }
 }
 fn main() -> eframe::Result {
+    let arg = |flag: &str| std::env::args().any(|a| a == flag);
+    if arg("--enable-startup") || arg("--disable-startup") {
+        if let Err(e) = startup::set(arg("--enable-startup")) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
+    let tray = arg("--tray");
+    if !arg("--self-test") && !startup::single(tray).unwrap_or_else(|_| std::process::exit(1)) {
+        return Ok(());
+    }
     let opts = eframe::NativeOptions {
         centered: true,
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([736., 532.])
+            .with_active(!tray)
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top(),
@@ -632,3 +715,18 @@ mod audio;
 mod mux;
 mod player;
 mod wasapi;
+#[test]
+fn remember_pause() {
+    let path = PathBuf::from(format!("target/prefs-{}.json", std::process::id()));
+    for paused in [true, false, true] {
+        let s = Settings {
+            paused,
+            ..Settings::default()
+        };
+        startup::replace(&path, &serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().paused, paused);
+    }
+    startup::replace(&path, b"{").unwrap();
+    assert!(Settings::load(&path).is_err());
+    std::fs::remove_file(path).unwrap()
+}

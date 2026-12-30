@@ -328,7 +328,32 @@ impl App {
         self.seek = Some(Instant::now())
     }
     fn options(&mut self, ui: &mut Ui) {
-        ui.heading("Запись экрана");
+        ui.horizontal(|ui| {
+            ui.heading("Запись экрана");
+            let mut flag = self.startup_enabled;
+            if ui
+                .add_enabled(
+                    self.smoke.is_none(),
+                    egui::Checkbox::new(&mut flag, "Запускать в трее при входе в Windows"),
+                )
+                .on_hover_text(
+                    "Сразу применяется. Запись или пауза восстанавливается автоматически.",
+                )
+                .changed()
+            {
+                match startup::set(flag) {
+                    Ok(()) => {
+                        self.startup_enabled = flag;
+                        self.status = if flag {
+                            "Автозапуск включён".into()
+                        } else {
+                            "Автозапуск выключен".into()
+                        }
+                    }
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
+        });
         let d = &mut self.draft;
         for i in self.layout.order {
             ui.horizontal(|ui| {
