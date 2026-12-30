@@ -503,4 +503,5 @@ fn main() -> eframe::Result {
     eframe::run_native("Rewind", opts, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
 }
 mod audio;
+mod mux;
 mod wasapi;
