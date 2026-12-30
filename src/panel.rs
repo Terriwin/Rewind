@@ -367,20 +367,40 @@ impl App {
         self.seek = Some(Instant::now())
     }
     fn options(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui|{
- ui.heading(crate::language::tr("Запись экрана","Capture"));
- ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
- let flag=self.startup_enabled;
- let title=if flag{crate::language::tr("Выключить автозапуск","Disable startup")}else{crate::language::tr("Включить автозапуск","Enable startup")};
- if ui.add_enabled(self.smoke.is_none(),Button::new(title)).on_hover_text(crate::language::tr("Сразу применяется. Запись или пауза восстанавливается автоматически.","Applies immediately. Rewind remembers whether recording was running or paused.")).clicked(){
- match startup::set(!flag){
- Ok(())=>{self.startup_enabled = !flag;self.status=if !flag{crate::language::tr("Автозапуск включён","Startup enabled").into()}else{crate::language::tr("Автозапуск выключен","Startup off").into()}},
- Err(e)=>self.status=e.to_string()
- }
- }
- ui.weak(if self.startup_enabled{crate::language::tr("При входе в Windows: в трее","Start in tray at sign-in")}else{crate::language::tr("Автозапуск выключен","Startup off")});
- });
- });
+        ui.horizontal(|ui| {
+            use crate::language::tr;
+            ui.heading(tr("Запись экрана", "Capture"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let flag = self.startup_enabled;
+                let title = if flag {
+                    tr("Выключить автозапуск", "Disable startup")
+                } else {
+                    tr("Включить автозапуск", "Enable startup")
+                };
+                let help = tr(
+                    "Применяется сразу. При входе восстановится запись или пауза.",
+                    "Applies immediately. Rewind remembers whether recording was running or paused."
+                );
+                if ui.add_enabled(self.smoke.is_none(), Button::new(title)).on_hover_text(help).clicked(){
+                    match startup::set(!flag) {
+                        Ok(()) => {
+                            self.startup_enabled = !flag;
+                            self.status = if !flag {
+                                tr("Автозапуск включён", "Startup enabled").into()
+                            } else {
+                                tr("Автозапуск выключен", "Startup off").into()
+                            };
+                        }
+                        Err(e) => self.status = e.to_string(),
+                    }
+                }
+                ui.weak(if self.startup_enabled {
+                    tr("При входе в Windows — в трее", "Start in tray at sign-in")
+                } else {
+                    tr("Автозапуск выключен", "Startup off")
+                });
+            });
+        });
         let d = &mut self.draft;
         ui.horizontal(|ui| {
             ui.label(crate::language::tr("Язык", "Language"));

@@ -180,7 +180,10 @@ fn run(
                     continue;
                 }
                 if streams.len() >= 16 {
-                    errors.insert(name.clone(), "Лимит 16 источников".into());
+                    errors.insert(
+                        name.clone(),
+                        crate::language::tr("Лимит 16 источников", "16 source limit").into(),
+                    );
                     continue;
                 }
                 match Stream::open(id) {

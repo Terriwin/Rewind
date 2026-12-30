@@ -233,7 +233,14 @@ fn encode(
             ]
             .map(String::from),
         );
-        labels.push(name.clone());
+        labels.push(
+            match name.as_str() {
+                crate::audio::MIC_NAME => crate::language::tr("Микрофон", "Microphone"),
+                crate::audio::SYSTEM_NAME => crate::language::tr("Системный звук", "System audio"),
+                other => other,
+            }
+            .to_owned(),
+        );
         pipes.push((pipe, data));
     }
     let count = pipes.len();
@@ -310,7 +317,7 @@ fn encode(
         labels.clear()
     }
     if mix {
-        labels.insert(0, "Общий микс".into());
+        labels.insert(0, crate::language::tr("Общий микс", "Full mix").into());
     }
     for (i, name) in labels.iter().enumerate() {
         args.extend([
