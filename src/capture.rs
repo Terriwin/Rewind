@@ -1,6 +1,6 @@
 use crate::buffer::*;
 use std::{
-    io::{BufReader, Read},
+    io::{BufRead, BufReader, Read},
     os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -13,7 +13,50 @@ pub fn ff() -> Command {
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     c
 }
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stats {
+    pub fps: f64,
+    pub mbps: f64,
+    pub drops: u64,
+    pub duplicates: u64,
+    pub at: Option<Instant>,
+}
+fn progress(stderr: impl Read, stats: Arc<Mutex<Stats>>, fault: Arc<Mutex<String>>) {
+    let mut diagnostic = None;
+    let mut current = Stats::default();
+    let mut prev = None;
+    let (mut frames, mut bytes) = (0u64, 0u64);
+    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        if let Some((key, value)) = line.split_once('=') {
+            let num = value.trim().parse::<u64>().unwrap_or(0);
+            match key {
+                "frame" => frames = num,
+                "total_size" => bytes = num,
+                "drop_frames" => current.drops = num,
+                "dup_frames" => current.duplicates = num,
+                "progress" => {
+                    let now = Instant::now();
+                    if let Some((at, f, b)) = prev {
+                        let dt = now.duration_since(at).as_secs_f64().max(0.001);
+                        current.fps = frames.saturating_sub(f) as f64 / dt;
+                        current.mbps = bytes.saturating_sub(b) as f64 * 8. / dt / 1e6;
+                        current.at = Some(now);
+                        *stats.lock().unwrap() = current;
+                    }
+                    prev = Some((now, frames, bytes));
+                }
+                _ => {}
+            }
+        } else if !line.is_empty() {
+            diagnostic = Some(line);
+        }
+    }
+    if let Some(line) = diagnostic {
+        *fault.lock().unwrap() = line;
+    }
+}
 pub struct Recorder {
+    pub stats: Arc<Mutex<Stats>>,
     child: Child,
     pub ring: Arc<Mutex<Ring>>,
     reader: Option<thread::JoinHandle<()>>,
@@ -31,6 +74,11 @@ impl Recorder {
             c.arg("-re");
         }
         c.args([
+            "-nostats",
+            "-stats_period",
+            "1",
+            "-progress",
+            "pipe:2",
             "-f",
             "lavfi",
             "-i",
@@ -87,18 +135,14 @@ impl Recorder {
             .spawn()
             .map_err(|e| e.to_string())?;
         let mut stream = BufReader::with_capacity(TS * 256, child.stdout.take().unwrap());
-        let mut stderr = child.stderr.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let ring = Arc::new(Mutex::new(Ring::default()));
         let shared = ring.clone();
         let error = Arc::new(Mutex::new(String::new()));
         let fault = error.clone();
-        thread::spawn(move || {
-            let mut msg = String::new();
-            let _ = stderr.read_to_string(&mut msg);
-            if !msg.is_empty() {
-                *fault.lock().unwrap() = msg;
-            }
-        });
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let feed = stats.clone();
+        thread::spawn(move || progress(stderr, feed, fault));
         let fault = error.clone();
         let reader = thread::spawn(move || {
             let mut p = [0u8; TS];
@@ -114,6 +158,7 @@ impl Recorder {
             }
         });
         Ok(Self {
+            stats,
             child,
             ring,
             reader: Some(reader),
@@ -183,6 +228,9 @@ mod tests {
     fn synthetic_roundtrip() {
         let rec = Recorder::start(0, 30, 22, true).unwrap();
         thread::sleep(std::time::Duration::from_millis(3750));
+        let stats = *rec.stats.lock().unwrap();
+        println!("{stats:?}");
+        assert!(stats.fps > 15. && stats.mbps > 0.);
         let clip = rec.clip();
         assert_eq!(clip.0.len(), 3, "{}", rec.error.lock().unwrap());
         drop(rec);

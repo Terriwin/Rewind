@@ -730,3 +730,4 @@ fn remember_pause() {
     assert!(Settings::load(&path).is_err());
     std::fs::remove_file(path).unwrap()
 }
+mod metrics;
