@@ -1,0 +1,12 @@
+[package]
+name = "rewind"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+global-hotkey = "0.10"
+tray-icon = {version = "0.26",default-features = false}
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
