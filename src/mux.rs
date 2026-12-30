@@ -571,3 +571,60 @@ fn panorama() {
         std::fs::remove_file(&path).unwrap();
     }
 }
+#[test]
+#[ignore = "Read both displays and WASAPI, inspect one fragmented MP4 in memory"]
+fn live_panorama() {
+    let [l, r] = crate::display::detect().order;
+    let sound = crate::audio::Engine::start(Default::default());
+    let left = capture::Recorder::start(l, 60, 21, false).unwrap();
+    let right = capture::Recorder::start(r, 60, 21, false).unwrap();
+    thread::sleep(Duration::from_millis(4400));
+    let (mut a, mut b) = (left.clip(), right.clip());
+    let cut = a.0.last().unwrap().end.min(b.0.last().unwrap().end);
+    a.align(cut);
+    b.align(cut);
+    assert!(a.0.len() >= 3 && b.0.len() >= 3);
+    let tracks = sound.snapshot();
+    let bytes = encode(
+        a.last(3),
+        None,
+        &tracks,
+        true,
+        true,
+        Edit {
+            right: Some(b.last(3)),
+            leading: 3,
+            trailing: 4,
+            fps: 60,
+            qp: 21,
+        },
+    )
+    .unwrap();
+    drop((left, right, sound));
+    let mut probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_packets",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_read_packets",
+            "-of",
+            "csv=p=0",
+            "pipe:0",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = probe.stdin.take().unwrap();
+    let send = thread::spawn(move || {
+        let _ = input.write_all(&bytes);
+    });
+    let out = probe.wait_with_output().unwrap();
+    send.join().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    println!("{text}");
+    assert!(text.contains("h264,3840,1080,138"));
+    assert!(text.matches("aac").count() >= 2);
+}
