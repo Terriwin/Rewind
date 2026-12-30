@@ -1,0 +1,78 @@
+//! Opt-in desktop test. Only CSV counters leave RAM. No audio devices.
+use crate::{capture::Recorder, metrics::Monitor};
+use std::{
+    io::Write,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    System::{ProcessStatus::*, Threading::*},
+};
+fn usage(pid: u32) -> (usize, u32) {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        assert!(!h.is_null());
+        let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
+        let mut handles = 0;
+        let ok = K32GetProcessMemoryInfo(
+            h,
+            (&raw mut info).cast(),
+            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        );
+        let ok2 = GetProcessHandleCount(h, &mut handles);
+        CloseHandle(h);
+        assert!(ok != 0 && ok2 != 0);
+        (info.PrivateUsage, handles)
+    }
+}
+#[test]
+#[ignore = "15 minutes of live DXGI capture on both displays in RAM. Writes only numeric measurements."]
+fn dual_monitor_soak() {
+    let mut file = std::fs::File::create("target/dual-soak.csv").unwrap();
+    writeln!(file,"sec,sec0,sec1,bytes0,bytes1,private_app,private_ff0,private_ff1,handles_app,handles_ff0,handles_ff1,rss_total,vram,cpu,enc,fps0,fps1,drop0,drop1,dup0,dup1").unwrap();
+    let pid = std::process::id();
+    let monitor = Monitor::start();
+    let before = usage(pid);
+    println!("before {before:?}");
+    let rec = [0, 1].map(|i| Recorder::start(i, 60, 21, false).unwrap());
+    let start = Instant::now();
+    let mut faults = 0;
+    for i in 1..=180 {
+        let t = i * 5;
+        thread::sleep(Duration::from_secs(t).saturating_sub(start.elapsed()));
+        let samples = rec.each_ref().map(|r| *r.stats.lock().unwrap());
+        let [(s0, b0), (s1, b1)] = rec.each_ref().map(|r| r.ring.lock().unwrap().stats());
+        let [(p0, h0), (p1, h1)] = rec.each_ref().map(|r| usage(r.pid()));
+        let (p, h) = usage(pid);
+        let m = *monitor.latest.lock().unwrap();
+        let [l, r] = samples;
+        writeln!(file,"{t},{s0},{s1},{b0},{b1},{p},{p0},{p1},{h},{h0},{h1},{},{:.0},{:.3},{:.3},{:.3},{:.3},{},{},{},{}",m.ram,m.vram.unwrap_or_default(),m.cpu.unwrap_or_default(),m.enc.unwrap_or_default(),l.fps,r.fps,l.drops,r.drops,l.duplicates,r.duplicates).unwrap();
+        file.flush().unwrap();
+        for (r, stats) in rec.iter().zip(samples) {
+            assert!(r.error.lock().unwrap().is_empty(), "Capture failed at {t}s");
+            if !stats
+                .at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+            {
+                faults += 1;
+            }
+        }
+        assert!(s0 <= 300 && s1 <= 300 && b0 < 1600 * 1024 * 1024 && b1 < 1600 * 1024 * 1024);
+        if i % 12 == 0 {
+            println!("{t}s: {s0}/{s1}s, private {p}, video {}", b0 + b1);
+        }
+    }
+    for r in &rec {
+        let c = r.clip();
+        assert!(c.0.len() > 1);
+        for idx in [0, c.0.len() - 1] {
+            let frame = crate::capture::preview(c.range(idx, idx + 1)).unwrap();
+            assert_eq!(frame.len(), 480 * 270 * 3);
+        }
+    }
+    drop(rec);
+    thread::sleep(Duration::from_secs(3));
+    println!("after {:?}, stale samples {faults}", usage(pid));
+    assert_eq!(faults, 0);
+}

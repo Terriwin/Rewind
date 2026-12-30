@@ -829,3 +829,6 @@ fn language_compatibility() {
     let loaded: Settings = serde_json::from_slice(&bytes).unwrap();
     assert!(loaded.english && loaded.paused);
 }
+
+#[cfg(test)]
+mod soak;

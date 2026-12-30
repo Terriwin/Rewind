@@ -94,18 +94,21 @@ impl State {
         if peak == 0 {
             return;
         }
-        let entry = self.levels.entry(name.into()).or_insert((at, 0));
+        if !self.levels.contains_key(name) {
+            self.levels.insert(name.into(), (at, 0));
+        }
+        let entry = self.levels.get_mut(name).unwrap();
         if entry.0.elapsed() > Duration::from_millis(100) || peak > entry.1 {
             *entry = (at, peak)
         }
         self.bytes += std::mem::size_of_val(data);
-        self.tracks
-            .entry(name.into())
-            .or_default()
-            .push_back(Packet {
-                at,
-                samples: data.into(),
-            });
+        if !self.tracks.contains_key(name) {
+            self.tracks.insert(name.into(), VecDeque::new());
+        }
+        self.tracks.get_mut(name).unwrap().push_back(Packet {
+            at,
+            samples: data.into(),
+        });
     }
     fn prune(&mut self) {
         let oldest = Instant::now() - Duration::from_secs(302);
@@ -115,6 +118,8 @@ impl State {
             }
         }
         self.tracks.retain(|_, t| !t.is_empty());
+        self.levels
+            .retain(|name, _| self.active.contains(name) || self.tracks.contains_key(name));
     }
 }
 pub struct Engine {
@@ -279,4 +284,24 @@ mod tests {
         assert!(s.active.contains(SYSTEM_NAME));
         assert!(s.errors.is_empty(), "{:?}", s.errors.values());
     }
+}
+#[test]
+fn old_audio_and_levels_are_released() {
+    let mut state = State::default();
+    let now = Instant::now();
+    for i in 0..1000 {
+        state.push(
+            &format!("old-{i}"),
+            now - Duration::from_secs(340),
+            &[1; 960],
+        );
+    }
+    let pinned = state.snapshot();
+    let weak = Arc::downgrade(&pinned["old-0"][0].samples);
+    state.prune();
+    assert!(state.levels.is_empty() && state.tracks.is_empty());
+    assert_eq!(state.bytes, 0);
+    assert!(weak.upgrade().is_some());
+    drop(pinned);
+    assert!(weak.upgrade().is_none());
 }

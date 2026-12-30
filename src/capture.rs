@@ -8,7 +8,12 @@ use std::{
     time::Instant,
 };
 pub fn ff() -> Command {
-    let mut c = Command::new("ffmpeg.exe");
+    let ffmpeg = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("ffmpeg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "ffmpeg.exe".into());
+    let mut c = Command::new(ffmpeg);
     c.creation_flags(0x08000000)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     c
@@ -63,6 +68,10 @@ pub struct Recorder {
     pub error: Arc<Mutex<String>>,
 }
 impl Recorder {
+    #[cfg(test)]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
     pub fn start(index: usize, fps: u32, qp: u32, synthetic: bool) -> Result<Self, String> {
         let input = if synthetic {
             format!("testsrc2=size=480x270:rate={fps}")
@@ -145,12 +154,8 @@ impl Recorder {
         thread::spawn(move || progress(stderr, feed, fault));
         let fault = error.clone();
         let reader = thread::spawn(move || {
-            let mut p = [0u8; TS];
-            while stream.read_exact(&mut p).is_ok() {
-                if let Err(e) = shared.lock().unwrap().packet(&p, Instant::now()) {
-                    *fault.lock().unwrap() = e.to_string();
-                    break;
-                }
+            if let Err(e) = drain_transport(&mut stream, &shared) {
+                *fault.lock().unwrap() = e.to_string();
             }
             let mut e = fault.lock().unwrap();
             if e.is_empty() {
@@ -167,6 +172,31 @@ impl Recorder {
     }
     pub fn clip(&self) -> Clip {
         self.ring.lock().unwrap().snapshot()
+    }
+}
+// One lock and timestamp per pipe read. Reads can split a TS packet at any byte.
+fn drain_transport(stream: &mut impl BufRead, shared: &Mutex<Ring>) -> std::io::Result<()> {
+    loop {
+        let bytes = stream.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (packets, _) = bytes.as_chunks::<TS>();
+        if packets.is_empty() {
+            let mut packet = [0u8; TS];
+            stream.read_exact(&mut packet)?;
+            shared.lock().unwrap().packet(&packet, Instant::now())?;
+        } else {
+            let now = Instant::now();
+            let count = packets.len();
+            {
+                let mut ring = shared.lock().unwrap();
+                for packet in packets {
+                    ring.packet(packet, now)?;
+                }
+            }
+            stream.consume(count * TS);
+        }
     }
 }
 impl Drop for Recorder {
@@ -268,5 +298,24 @@ fn two_displays() {
         );
         assert!((3..=6).contains(&c.0.len()));
         assert_eq!(preview(c.last(1)).unwrap().len(), 480 * 270 * 3);
+    }
+}
+#[test]
+fn packet_batches_preserve_gops() {
+    let mut data = Vec::new();
+    for n in 0..15 {
+        for pid in [0, 1, 1, 1] {
+            let mut p = [0u8; TS];
+            p[..4].copy_from_slice(&[0x47, 0x40, pid, n]);
+            data.extend_from_slice(&p);
+        }
+    }
+    for cap in [1, 177, 188, 189, 1024, 48128] {
+        let ring = Mutex::new(Ring::default());
+        drain_transport(&mut BufReader::with_capacity(cap, &data[..]), &ring).unwrap();
+        let clip = ring.lock().unwrap().snapshot();
+        let mut result = Vec::new();
+        clip.write(&mut result).unwrap();
+        assert_eq!(result, &data[..14 * 4 * TS]);
     }
 }

@@ -98,3 +98,28 @@ mod tests {
         assert!(r.packet(&[0; TS], Instant::now()).is_err());
     }
 }
+#[test]
+fn repeated_pinning_releases_evicted_segments() {
+    let mut r = Ring::default();
+    let mut p = [0u8; TS];
+    p[0] = 0x47;
+    p[1] = 0x40;
+    let mut previous = None;
+    for n in 0..7200 {
+        for pid in [0, 1, 2] {
+            p[2] = pid;
+            r.packet(&p, Instant::now()).unwrap();
+        }
+        if n % 320 == 310 {
+            if let Some((weak, clip)) = previous.take() {
+                let weak: std::sync::Weak<[u8]> = weak;
+                assert_eq!(weak.strong_count(), 1);
+                drop(clip);
+                assert_eq!(weak.strong_count(), 0);
+            }
+            let clip = r.snapshot();
+            previous = Some((Arc::downgrade(&clip.0[0].data), clip));
+            assert_eq!(r.stats(), (300, 301 * 3 * TS));
+        }
+    }
+}
