@@ -19,6 +19,7 @@ impl App {
         v.selection.bg_fill = C::from_gray(75);
         v.selection.stroke.color = C::WHITE;
         v.hyperlink_color = C::WHITE;
+        v.weak_text_color = Some(C::from_gray(165));
         ui.style_mut().visuals = v;
         ui.spacing_mut().item_spacing = vec2(10., 10.);
         ui.spacing_mut().button_padding = vec2(12., 7.);
@@ -44,11 +45,18 @@ impl App {
                     }
                 }
                 ui.horizontal(|ui| {
+                    let (icon, _) = ui.allocate_exact_size(vec2(25., 22.), egui::Sense::hover());
+                    for dx in [0., 12.] {
+                        let a = icon.left_center() + vec2(dx, 0.);
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![a, a + vec2(12., -9.), a + vec2(12., 9.)],
+                            C::WHITE,
+                            egui::Stroke::NONE,
+                        ));
+                    }
                     let title = ui.add(
-                        egui::Label::new(
-                            Text::new("◀◀   Rewind").size(23.).strong().color(C::WHITE),
-                        )
-                        .sense(egui::Sense::drag()),
+                        egui::Label::new(Text::new("Rewind").size(23.).strong().color(C::WHITE))
+                            .sense(egui::Sense::drag()),
                     );
                     if title.drag_started() {
                         ctx.send_viewport_cmd(V::StartDrag)
@@ -77,6 +85,7 @@ impl App {
                             })
                             .clicked()
                         {
+                            self.editor.pause();
                             self.mixing = false;
                             self.settings = !self.settings;
                             self.draft = self.cfg.clone()
@@ -89,6 +98,7 @@ impl App {
                             })
                             .clicked()
                         {
+                            self.editor.pause();
                             self.mixing = !self.mixing;
                             self.settings = false;
                         }
@@ -110,6 +120,8 @@ impl App {
                     self.mixer(ui)
                 } else if self.settings {
                     self.options(ui)
+                } else if self.editor.open {
+                    self.editor_ui(ui)
                 } else {
                     ui.horizontal(|ui| {
                         for i in self.layout.order {
@@ -189,12 +201,22 @@ impl App {
                         {
                             self.select(3)
                         }
+                        if ui
+                            .add_enabled(self.len() > 0, Button::new("Плеер"))
+                            .clicked()
+                        {
+                            self.edit()
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(Text::new(clock(self.end - self.start)).size(20.).strong());
+                            ui.label(
+                                Text::new(crate::editor::stamp(self.end - self.start))
+                                    .size(20.)
+                                    .strong(),
+                            );
                             ui.weak("Длительность");
                         });
                     });
-                    let n = self.len();
+                    let n = self.len() * 10;
                     ui.spacing_mut().slider_width = 525.;
                     ui.add_enabled_ui(n > 0, |ui| {
                         for (name, start) in [("Начало", true), ("Конец", false)] {
@@ -214,7 +236,11 @@ impl App {
                                     }
                                     self.seek = Some(Instant::now() + Duration::from_millis(170));
                                 }
-                                ui.monospace(clock(if start { self.start } else { self.end }));
+                                ui.monospace(crate::editor::stamp(if start {
+                                    self.start
+                                } else {
+                                    self.end
+                                }));
                             });
                         }
                         ui.horizontal(|ui| {
@@ -229,7 +255,7 @@ impl App {
                                     self.follow = false;
                                     self.tail = false;
                                     self.end = n;
-                                    self.start = n.saturating_sub(secs);
+                                    self.start = n.saturating_sub(secs * 10);
                                     self.seek = Some(Instant::now())
                                 }
                             }
@@ -292,9 +318,13 @@ impl App {
     fn select(&mut self, i: usize) {
         self.follow = false;
         self.tail = false;
+        let before = self.len() * 10;
         self.chosen = i;
-        self.start = 0;
-        self.end = self.len();
+        let after = self.len() * 10;
+        self.start = after
+            .saturating_sub(before - self.start)
+            .min(after.saturating_sub(1));
+        self.end = after.saturating_sub(before - self.end).max(self.start + 1);
         self.seek = Some(Instant::now())
     }
     fn options(&mut self, ui: &mut Ui) {

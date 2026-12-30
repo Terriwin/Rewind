@@ -2,6 +2,7 @@
 mod buffer;
 mod capture;
 mod display;
+mod editor;
 mod mixer;
 mod panel;
 use buffer::Clip;
@@ -77,6 +78,8 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    context: egui::Context,
+    editor: editor::Editor,
     engine: Option<audio::Engine>,
     pinned: audio::Snapshot,
     omit: std::collections::BTreeSet<String>,
@@ -191,6 +194,8 @@ impl App {
                 .unwrap_or_default()
         };
         let mut a = Self {
+            context: ctx.clone(),
+            editor: Default::default(),
             layout: display::detect(),
             _tray: tray,
             keys,
@@ -243,6 +248,7 @@ impl App {
         }
     }
     fn clear(&mut self) {
+        self.editor = Default::default();
         self.frozen = Default::default();
         self.pinned.clear();
         self.omit.clear();
@@ -314,7 +320,7 @@ impl App {
         } else {
             p
         };
-        self.end = self.frozen[self.chosen].0.len();
+        self.end = self.frozen[self.chosen].0.len() * 10;
         self.seek = Some(Instant::now());
     }
     fn preview(&mut self, ctx: &egui::Context) {
@@ -328,9 +334,9 @@ impl App {
             }
             let idx = n
                 .saturating_sub(self.len().saturating_sub(if self.tail {
-                    self.end.saturating_sub(1)
+                    self.end.saturating_sub(1) / 10
                 } else {
-                    self.start
+                    self.start / 10
                 }))
                 .min(n - 1);
             let part = clip.range(idx, idx + 1);
@@ -368,18 +374,18 @@ impl App {
             return;
         }
         let (start, end) = if quick {
-            (0, n)
+            (0, n * 10)
         } else {
             (self.start, self.end)
         };
-        if start >= end || end > n {
+        if start >= end || end > n * 10 {
             return;
         }
         let mut selected: Vec<_> = clips
             .into_iter()
             .enumerate()
             .filter(|(i, _)| which >= 2 || *i == which)
-            .map(|(i, c)| (i, c.last(n).range(start, end)))
+            .map(|(i, c)| (i, c.last(n).range(start / 10, end.div_ceil(10))))
             .collect();
         let mut tracks = if quick {
             self.live_audio()
@@ -422,7 +428,8 @@ impl App {
                             right: Some(right),
                             fps: fps[0].max(fps[1]),
                             qp,
-                            ..Default::default()
+                            leading: start % 10,
+                            trailing: (10 - end % 10) % 10,
                         },
                     );
                 }
@@ -437,6 +444,8 @@ impl App {
                         mux::Edit {
                             qp,
                             fps: fps[i],
+                            leading: start % 10,
+                            trailing: (10 - end % 10) % 10,
                             ..Default::default()
                         },
                     )?
@@ -444,7 +453,10 @@ impl App {
                 Ok(())
             };
             let msg = match run() {
-                Ok(()) => format!("Сохранено • {} с  /  Видео\\Rewind", end - start),
+                Ok(()) => format!(
+                    "Сохранено • {}  /  Видео\\Rewind",
+                    editor::stamp(end - start)
+                ),
                 Err(e) => e,
             };
             post(&c, &t, Event::Done(msg));
@@ -530,7 +542,33 @@ impl eframe::App for App {
             }
             if let Some(s) = self.smoke {
                 if !self.checked && self.thumbs.iter().all(Option::is_some) && self.available >= 2 {
-                    if !self.mixing {
+                    if !self.mixing && !self.editor.open {
+                        self.follow = false;
+                        self.chosen = 3;
+                        self.start = 2;
+                        self.end = self.len() * 10 - 1;
+                        self.pinned.insert(
+                            "silent.exe".into(),
+                            vec![audio::Packet {
+                                at: self.frozen[0].0[0].end - Duration::from_secs(1),
+                                samples: vec![0; 192000].into(),
+                            }],
+                        );
+                        self.edit();
+                        self.decode(true);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if self.editor.open {
+                        if self.editor.pos < 9 && s.elapsed().as_secs() < 5 {
+                            ctx.request_repaint_after(Duration::from_millis(30));
+                            return;
+                        }
+                        assert!(self.editor.pos >= 9);
+                        self.editor.pause();
+                        self.editor.open = false;
+                        self.pinned.clear();
+                        self.chosen = self.layout.primary;
                         self.follow = false;
                         let at = self.frozen[self.chosen].0[0].end - Duration::from_secs(1);
                         for name in ["game.exe", "chat.exe", audio::MIC_NAME] {
@@ -546,7 +584,7 @@ impl eframe::App for App {
                         ctx.request_repaint();
                         return;
                     }
-                    if s.elapsed().as_millis() < 4100 {
+                    if s.elapsed().as_millis() < 5000 {
                         ctx.request_repaint_after(Duration::from_millis(100));
                         return;
                     }

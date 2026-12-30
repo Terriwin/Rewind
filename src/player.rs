@@ -75,7 +75,7 @@ impl Player {
 }
 fn run(
     ctx: &egui::Context,
-    mut req: Request,
+    req: Request,
     height: usize,
     stop: &Arc<AtomicBool>,
     view: &Mutex<View>,
@@ -181,18 +181,7 @@ fn run(
     while !stop.load(Ordering::Acquire) {
         let played = if let Some(s) = &mut speaker {
             s.pump(total, |cursor, samples| {
-                let from = start + Duration::from_secs_f64(cursor as f64 / 48000.);
-                let to = from + Duration::from_secs_f64(samples.len() as f64 / 96000.);
-                while head < audio.len()
-                    && audio[head].at
-                        + Duration::from_secs_f64(audio[head].samples.len() as f64 / 96000.)
-                        <= from
-                {
-                    head += 1;
-                }
-                for p in audio[head..].iter().take_while(|p| p.at < to) {
-                    mux::place(samples, p, from)
-                }
+                render_chunk(&audio, &mut head, start, cursor, samples);
             })
             .map_err(|e| format!("Вывод звука: {e}"))?
         } else {
@@ -227,6 +216,54 @@ fn run(
         thread::sleep(Duration::from_millis(5));
     }
     Ok(())
+}
+fn render_chunk(
+    audio: &[Packet],
+    head: &mut usize,
+    start: Instant,
+    cursor: u64,
+    samples: &mut [i16],
+) {
+    let from = start + Duration::from_secs_f64(cursor as f64 / 48000.);
+    let to = from + Duration::from_secs_f64(samples.len() as f64 / 96000.);
+    while *head < audio.len()
+        && audio[*head].at + Duration::from_secs_f64(audio[*head].samples.len() as f64 / 96000.)
+            <= from
+    {
+        *head += 1;
+    }
+    for p in audio[*head..].iter().take_while(|p| p.at < to) {
+        mux::place(samples, p, from)
+    }
+}
+#[test]
+fn seek_audio_and_mix() {
+    let at = Instant::now();
+    let packets = [
+        Packet {
+            at,
+            samples: vec![100; 9600].into(),
+        },
+        Packet {
+            at: at + Duration::from_millis(100),
+            samples: vec![300; 9600].into(),
+        },
+        Packet {
+            at: at + Duration::from_millis(150),
+            samples: vec![700; 4800].into(),
+        },
+    ];
+    let mut pcm = [0; 4800];
+    let mut head = 0;
+    let seek = at + Duration::from_millis(100);
+    render_chunk(&packets, &mut head, seek, 0, &mut pcm);
+    assert!(pcm.iter().all(|v| *v == 300));
+    pcm.fill(0);
+    render_chunk(&packets, &mut head, seek, 2400, &mut pcm);
+    assert!(pcm.iter().all(|v| *v == 1000));
+    pcm.fill(0);
+    render_chunk(&packets, &mut head, seek, 4800, &mut pcm);
+    assert!(pcm.iter().all(|v| *v == 0));
 }
 #[cfg(test)]
 mod tests {

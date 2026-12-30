@@ -63,10 +63,11 @@ impl App {
             .filter(|(i, _)| self.chosen >= 2 || *i == self.chosen)
             .filter_map(|(_, c)| {
                 let base = c.0.len().checked_sub(length)?;
-                let start = c.0.get(base + self.start)?.end - std::time::Duration::from_secs(1);
+                let start = c.0.get(base + self.start / 10)?.end
+                    - std::time::Duration::from_millis(1000 - 100 * (self.start % 10) as u64);
                 Some((
                     start,
-                    start + std::time::Duration::from_secs((self.end - self.start) as u64),
+                    start + std::time::Duration::from_millis((self.end - self.start) as u64 * 100),
                 ))
             })
             .collect::<Vec<_>>();
