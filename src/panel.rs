@@ -27,7 +27,7 @@ impl App {
             .fill(C::from_gray(23))
             .inner_margin(22)
             .show(ui, |ui| {
-                ui.set_min_size(vec2(692., 488.));
+                ui.set_min_size(vec2(692., 546.));
                 let mut ram = self
                     .engine
                     .as_ref()
@@ -85,6 +85,7 @@ impl App {
                             })
                             .clicked()
                         {
+                            self.show_resources = false;
                             self.editor.pause();
                             self.mixing = false;
                             self.settings = !self.settings;
@@ -98,6 +99,7 @@ impl App {
                             })
                             .clicked()
                         {
+                            self.show_resources = false;
                             self.editor.pause();
                             self.mixing = !self.mixing;
                             self.settings = false;
@@ -115,8 +117,10 @@ impl App {
                         }
                     });
                 });
-                ui.separator();
-                if self.mixing {
+                let sample = self.resource_strip(ui);
+                if self.show_resources {
+                    self.resources(ui, sample, ram)
+                } else if self.mixing {
                     self.mixer(ui)
                 } else if self.settings {
                     self.options(ui)

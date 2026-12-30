@@ -3,9 +3,11 @@ mod buffer;
 mod capture;
 mod display;
 mod editor;
+mod metrics;
 mod mixer;
 mod panel;
 mod startup;
+mod widget;
 use buffer::Clip;
 use capture::Recorder;
 use eframe::egui::{self, ViewportCommand as V};
@@ -95,6 +97,8 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    monitor: Option<metrics::Monitor>,
+    show_resources: bool,
     startup_enabled: bool,
     hide_after_paint: bool,
     context: egui::Context,
@@ -236,6 +240,8 @@ impl App {
         }
         let startup_enabled = startup::enabled().unwrap_or(false);
         let mut a = Self {
+            monitor: None,
+            show_resources: false,
             startup_enabled,
             hide_after_paint: tray_mode,
             context: ctx.clone(),
@@ -509,6 +515,10 @@ impl App {
     fn toggle(&mut self, ctx: &egui::Context) {
         self.hide_after_paint = false;
         self.visible = !self.visible;
+        if !self.visible {
+            self.monitor = None;
+            self.show_resources = false;
+        }
         if self.visible {
             self.layout = display::detect();
         }
@@ -570,6 +580,9 @@ impl eframe::App for App {
             }
         }
         if self.visible {
+            if self.monitor.is_none() {
+                self.monitor = Some(metrics::Monitor::start());
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.toggle(ctx);
                 return;
@@ -642,6 +655,8 @@ impl eframe::App for App {
                         ctx.request_repaint();
                         return;
                     }
+                    self.show_resources =
+                        s.elapsed().as_millis() > 3950 && s.elapsed().as_millis() < 4800;
                     if s.elapsed().as_millis() < 5000 {
                         ctx.request_repaint_after(Duration::from_millis(100));
                         return;
@@ -702,7 +717,7 @@ fn main() -> eframe::Result {
         centered: true,
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([736., 532.])
+            .with_inner_size([736., 590.])
             .with_active(!tray)
             .with_decorations(false)
             .with_resizable(false)
@@ -730,4 +745,3 @@ fn remember_pause() {
     assert!(Settings::load(&path).is_err());
     std::fs::remove_file(path).unwrap()
 }
-mod metrics;
