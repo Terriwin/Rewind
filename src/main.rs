@@ -2,6 +2,7 @@
 mod buffer;
 mod capture;
 mod display;
+mod mixer;
 mod panel;
 use buffer::Clip;
 use capture::Recorder;
@@ -37,6 +38,8 @@ fn prefs() -> PathBuf {
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 struct Settings {
+    #[serde(default)]
+    sound: audio::Config,
     enabled: [bool; 2],
     fps: [u32; 2],
     qp: u32,
@@ -48,6 +51,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: [true, true],
+            sound: Default::default(),
             fps: [60, 60],
             qp: 21,
             paused: false,
@@ -73,6 +77,10 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    engine: Option<audio::Engine>,
+    pinned: audio::Snapshot,
+    omit: std::collections::BTreeSet<String>,
+    mixing: bool,
     layout: display::Layout,
     _tray: TrayIcon,
     keys: GlobalHotKeyManager,
@@ -199,6 +207,10 @@ impl App {
             available: 0,
             visible: true,
             settings: false,
+            engine: None,
+            pinned: Default::default(),
+            omit: Default::default(),
+            mixing: false,
             status,
             thumbs: Default::default(),
             generation: 0,
@@ -232,6 +244,8 @@ impl App {
     }
     fn clear(&mut self) {
         self.frozen = Default::default();
+        self.pinned.clear();
+        self.omit.clear();
         self.available = 0;
         self.start = 0;
         self.end = 0;
@@ -243,6 +257,10 @@ impl App {
         self.clear();
         self.follow = true;
         self.rec = Default::default();
+        self.engine = None;
+        if !self.cfg.paused && self.smoke.is_none() {
+            self.engine = Some(audio::Engine::start(self.cfg.sound.clone()));
+        }
         if !self.cfg.paused {
             for i in 0..2 {
                 if self.cfg.enabled[i] {
@@ -288,6 +306,7 @@ impl App {
         self.clear();
         self.tail = false;
         self.frozen = self.snapshot();
+        self.pinned = self.live_audio();
         self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
         let p = self.layout.primary;
         self.chosen = if self.frozen[p].0.is_empty() {
@@ -362,6 +381,16 @@ impl App {
             .filter(|(i, _)| which == 2 || *i == which)
             .map(|(i, c)| (i, c.last(n).range(start, end)))
             .collect();
+        let mut tracks = if quick {
+            self.live_audio()
+        } else {
+            self.pinned.clone()
+        };
+        if !quick {
+            tracks.retain(|name, _| !self.omit.contains(name));
+        }
+        let mix = self.cfg.sound.mix;
+        let stems = self.cfg.sound.stems;
         self.busy = true;
         self.status = "Сохранение…".into();
         let (t, c) = (self.tx.clone(), ctx.clone());
@@ -374,7 +403,7 @@ impl App {
                 std::fs::create_dir_all(output()).map_err(|e| e.to_string())?;
                 for (i, clip) in selected {
                     let p = output().join(format!("Rewind-{id}-{}.mp4", i + 1));
-                    capture::export(clip, &p.to_string_lossy())?
+                    mux::export(clip, &p.to_string_lossy(), &tracks, mix, stems)?
                 }
                 Ok(())
             };
@@ -465,12 +494,35 @@ impl eframe::App for App {
             }
             if let Some(s) = self.smoke {
                 if !self.checked && self.thumbs.iter().all(Option::is_some) && self.available >= 2 {
+                    if !self.mixing {
+                        self.follow = false;
+                        let at = self.frozen[self.chosen].0[0].end - Duration::from_secs(1);
+                        for name in ["game.exe", "chat.exe", audio::MIC_NAME] {
+                            self.pinned.insert(
+                                name.into(),
+                                vec![audio::Packet {
+                                    at,
+                                    samples: vec![0; 960].into(),
+                                }],
+                            );
+                        }
+                        self.mixing = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if s.elapsed().as_millis() < 4100 {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                        return;
+                    }
+                    assert_eq!(self.pinned.len(), 3);
                     self.pause();
                     assert_eq!(self.available, 0);
                     assert!(self.rec.iter().all(Option::is_none));
                     assert!(self.frozen.iter().all(|c| c.0.is_empty()));
                     self.checked = true;
                     self.settings = true;
+                    self.mixing = false;
+                    assert!(self.pinned.is_empty() && self.engine.is_none());
                 }
                 if s.elapsed().as_secs() > 6 {
                     if !self.checked {
@@ -482,7 +534,7 @@ impl eframe::App for App {
             if self.seek.is_some_and(|s| Instant::now() >= s) {
                 self.preview(ctx)
             }
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(Duration::from_millis(if self.mixing { 80 } else { 200 }));
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {

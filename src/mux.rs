@@ -281,7 +281,7 @@ mod tests {
             );
         }
         let path = format!("target/mux-{}.mp4", std::process::id());
-        export(clip, &path, &tracks, true, true).unwrap();
+        export(clip.clone(), &path, &tracks, true, true).unwrap();
         let out = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -315,13 +315,40 @@ mod tests {
                 .unwrap();
             let samples = out
                 .stdout
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]))
                 .collect::<Vec<_>>();
             assert!((95000..98000).contains(&samples.len()));
             let crosses = samples.windows(2).filter(|s| s[0] <= 0 && s[1] > 0).count() as f64;
             assert!((crosses / 2. - f).abs() < 10., "{crosses}");
         }
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        tracks.remove("Discord");
+        for (mix, stems, labels) in [
+            (true, false, "Общий микс"),
+            (false, true, "Game"),
+            (false, false, ""),
+        ] {
+            export(clip.clone(), &path, &tracks, mix, stems).unwrap();
+            let out = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream_tags=handler_name",
+                    "-of",
+                    "csv=p=0",
+                    &path,
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), labels);
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }

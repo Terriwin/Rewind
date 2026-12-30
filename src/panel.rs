@@ -27,7 +27,11 @@ impl App {
             .inner_margin(22)
             .show(ui, |ui| {
                 ui.set_min_size(vec2(692., 488.));
-                let mut ram = 0;
+                let mut ram = self
+                    .engine
+                    .as_ref()
+                    .map(|e| e.state.lock().unwrap().bytes)
+                    .unwrap_or_default();
                 let mut live = 0;
                 let mut error = String::new();
                 for r in self.rec.iter().flatten() {
@@ -73,8 +77,20 @@ impl App {
                             })
                             .clicked()
                         {
+                            self.mixing = false;
                             self.settings = !self.settings;
                             self.draft = self.cfg.clone()
+                        }
+                        if ui
+                            .button(if self.mixing {
+                                "К клипу"
+                            } else {
+                                "Аудио"
+                            })
+                            .clicked()
+                        {
+                            self.mixing = !self.mixing;
+                            self.settings = false;
                         }
                         if ui
                             .button(if self.cfg.paused {
@@ -90,7 +106,9 @@ impl App {
                     });
                 });
                 ui.separator();
-                if self.settings {
+                if self.mixing {
+                    self.mixer(ui)
+                } else if self.settings {
                     self.options(ui)
                 } else {
                     ui.horizontal(|ui| {
@@ -228,9 +246,24 @@ impl App {
                         &self.status
                     };
                     if msg.is_empty() {
-                        ui.weak("Только видео   /   Alt + \\   Скрыть");
+                        let active = self
+                            .engine
+                            .as_ref()
+                            .map(|e| e.state.lock().unwrap().errors.len())
+                            .unwrap_or(0);
+                        if active > 0 {
+                            ui.colored_label(C::LIGHT_RED, format!("Аудио • ошибок {active}"));
+                        } else {
+                            ui.weak(if self.cfg.paused {
+                                "Захват остановлен"
+                            } else if self.cfg.sound.mic {
+                                "Микрофон вкл   /   Alt + \\"
+                            } else {
+                                "Микрофон выкл   /   Alt + \\"
+                            });
+                        }
                     } else {
-                        ui.label(msg.chars().take(65).collect::<String>())
+                        ui.label(msg.chars().take(42).collect::<String>())
                             .on_hover_text(msg);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -287,7 +320,7 @@ impl App {
                 ui.text_edit_singleline(&mut d.binds[i]);
             });
         }
-        ui.weak("Смена экрана, FPS или качества очистит историю. Звук пока не записывается.");
+        ui.weak("Смена экрана, FPS или качества очистит историю.");
         if action(ui, "Применить") && self.smoke.is_none() {
             if !d.enabled.contains(&true)
                 || (d.quick < 2 && !d.enabled[d.quick])
