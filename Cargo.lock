@@ -1582,6 +1582,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "global-hotkey",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tray-icon",

@@ -1,3 +1,434 @@
+#![windows_subsystem = "windows"]
 mod buffer;
 mod capture;
-fn main() {}
+mod panel;
+use buffer::Clip;
+use capture::Recorder;
+use eframe::egui::{self, ViewportCommand as V};
+use global_hotkey::{
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    hotkey::{Code, HotKey, Modifiers},
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tray_icon::{
+    Icon, TrayIcon, TrayIconBuilder,
+    menu::{Menu, MenuEvent, MenuItem},
+};
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+}
+fn output() -> PathBuf {
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+        .join("Videos")
+        .join("Rewind")
+}
+fn prefs() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("Rewind")
+        .join("settings.json")
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+struct Settings {
+    enabled: [bool; 2],
+    fps: [u32; 2],
+    qp: u32,
+    paused: bool,
+    quick: usize,
+    binds: [String; 2],
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: [true, true],
+            fps: [60, 60],
+            qp: 21,
+            paused: false,
+            quick: 0,
+            binds: Default::default(),
+        }
+    }
+}
+impl Settings {
+    fn save(&self) -> std::io::Result<()> {
+        let path = prefs();
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_vec_pretty(self)?)
+    }
+}
+enum Event {
+    Hot(u32),
+    Toggle,
+    Pause,
+    Quick,
+    Exit,
+    Done(String),
+    Thumb(u64, usize, Vec<u8>),
+}
+struct App {
+    _tray: TrayIcon,
+    keys: GlobalHotKeyManager,
+    extra: Vec<HotKey>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    cfg: Settings,
+    draft: Settings,
+    rec: [Option<Recorder>; 2],
+    frozen: [Clip; 2],
+    chosen: usize,
+    start: usize,
+    end: usize,
+    available: usize,
+    visible: bool,
+    settings: bool,
+    status: String,
+    thumbs: [Option<egui::TextureHandle>; 2],
+    generation: u64,
+    seek: Option<Instant>,
+    busy: bool,
+    protected: bool,
+}
+fn post(ctx: &egui::Context, tx: &Sender<Event>, event: Event) {
+    let _ = tx.send(event);
+    ctx.request_repaint();
+}
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let ctx = cc.egui_ctx.clone();
+        let protected = match cc.window_handle()?.as_raw() {
+            RawWindowHandle::Win32(w) => unsafe {
+                SetWindowDisplayAffinity(w.hwnd.get(), 0x11) != 0
+            },
+            _ => false,
+        };
+        let (tx, rx) = mpsc::channel();
+        let menu = Menu::new();
+        for (id, label) in [
+            ("show", "Rewind    Alt + \\"),
+            ("pause", "Пауза / Продолжить"),
+            ("quick", "Сохранить откат"),
+            ("exit", "Выйти"),
+        ] {
+            menu.append(&MenuItem::with_id(id, label, true, None))?;
+        }
+        let mut rgba = vec![];
+        for y in 0i32..32 {
+            for x in 0i32..32 {
+                let on = [4, 15]
+                    .iter()
+                    .any(|a| x >= *a && x <= a + 11 && (y - 16).abs() <= x - a);
+                let v = if on { 245 } else { 26 };
+                rgba.extend([v, v, v, 255]);
+            }
+        }
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("Rewind")
+            .with_icon(Icon::from_rgba(rgba, 32, 32)?)
+            .build()?;
+        let (c, t) = (ctx.clone(), tx.clone());
+        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            post(
+                &c,
+                &t,
+                match e.id.0.as_str() {
+                    "pause" => Event::Pause,
+                    "quick" => Event::Quick,
+                    "exit" => Event::Exit,
+                    _ => Event::Toggle,
+                },
+            )
+        }));
+        let keys = GlobalHotKeyManager::new()?;
+        let mut status = String::new();
+        let toggle = HotKey::new(Some(Modifiers::ALT), Code::Backslash);
+        if keys.register(toggle).is_err() {
+            status = "Alt + \\ занято. Открывай через трей.".into()
+        }
+        let (c, t) = (ctx.clone(), tx.clone());
+        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+            if e.state == HotKeyState::Pressed {
+                let _ = t.send(Event::Hot(e.id));
+                c.request_repaint();
+            }
+        }));
+        let cfg: Settings = std::fs::read(prefs())
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        let mut a = Self {
+            _tray: tray,
+            keys,
+            extra: vec![],
+            tx,
+            rx,
+            draft: cfg.clone(),
+            cfg,
+            rec: Default::default(),
+            frozen: Default::default(),
+            chosen: 0,
+            start: 0,
+            end: 0,
+            available: 0,
+            visible: true,
+            settings: false,
+            status,
+            thumbs: Default::default(),
+            generation: 0,
+            seek: None,
+            busy: false,
+            protected,
+        };
+        a.bind();
+        a.restart();
+        Ok(a)
+    }
+    fn bind(&mut self) {
+        for h in self.extra.drain(..) {
+            let _ = self.keys.unregister(h);
+        }
+        for s in &self.cfg.binds {
+            let h = s
+                .trim()
+                .parse::<HotKey>()
+                .ok()
+                .filter(|h| self.keys.register(*h).is_ok());
+            if !s.trim().is_empty() && h.is_none() {
+                self.status = format!("Недоступно сочетание {s}")
+            }
+            self.extra.push(h.unwrap_or(HotKey::new(None, Code::F24)));
+        }
+    }
+    fn clear(&mut self) {
+        self.frozen = Default::default();
+        self.available = 0;
+        self.start = 0;
+        self.end = 0;
+        self.thumbs = Default::default();
+        self.generation += 1;
+        self.seek = None;
+    }
+    fn restart(&mut self) {
+        self.clear();
+        self.rec = Default::default();
+        if !self.cfg.paused {
+            for i in 0..2 {
+                if self.cfg.enabled[i] {
+                    match Recorder::start(i, self.cfg.fps[i], self.cfg.qp, false) {
+                        Ok(r) => self.rec[i] = Some(r),
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+        }
+    }
+    fn pause(&mut self) {
+        self.cfg.paused = !self.cfg.paused;
+        self.draft.paused = self.cfg.paused;
+        self.status = if self.cfg.paused {
+            "История очищена".into()
+        } else {
+            "".into()
+        };
+        self.restart();
+        if let Err(e) = self.cfg.save() {
+            self.status = e.to_string()
+        }
+    }
+    fn snapshot(&self) -> [Clip; 2] {
+        let mut clips = std::array::from_fn(|i| {
+            self.rec[i]
+                .as_ref()
+                .filter(|r| r.error.lock().unwrap().is_empty())
+                .map(Recorder::clip)
+                .unwrap_or_default()
+        });
+        if let Some(cut) = clips.iter().filter_map(|c| c.0.last().map(|s| s.end)).min() {
+            for c in &mut clips {
+                c.align(cut)
+            }
+        }
+        clips
+    }
+    fn freeze(&mut self) {
+        self.clear();
+        self.frozen = self.snapshot();
+        self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
+        self.chosen = if self.frozen[0].0.is_empty() { 1 } else { 0 };
+        self.end = self.frozen[self.chosen].0.len();
+        self.seek = Some(Instant::now());
+    }
+    fn preview(&mut self, ctx: &egui::Context) {
+        self.seek = None;
+        self.generation += 1;
+        for i in 0..2 {
+            let clip = &self.frozen[i];
+            let n = clip.0.len();
+            if n == 0 {
+                continue;
+            }
+            let idx = n
+                .saturating_sub(self.len().saturating_sub(self.start))
+                .min(n - 1);
+            let part = clip.range(idx, idx + 1);
+            let (t, c, g) = (self.tx.clone(), ctx.clone(), self.generation);
+            thread::spawn(move || {
+                if let Ok(v) = capture::preview(part) {
+                    post(&c, &t, Event::Thumb(g, i, v))
+                }
+            });
+        }
+    }
+    fn len(&self) -> usize {
+        if self.chosen == 2 {
+            self.frozen.iter().map(|c| c.0.len()).min().unwrap()
+        } else {
+            self.frozen[self.chosen].0.len()
+        }
+    }
+    fn save(&mut self, ctx: &egui::Context, quick: bool) {
+        if self.busy {
+            return;
+        }
+        let (clips, which) = if quick {
+            (self.snapshot(), self.cfg.quick)
+        } else {
+            (self.frozen.clone(), self.chosen)
+        };
+        let n = if which == 2 {
+            clips.iter().map(|c| c.0.len()).min().unwrap()
+        } else {
+            clips[which].0.len()
+        };
+        if n == 0 {
+            self.status = "Нет записи с выбранного экрана".into();
+            return;
+        }
+        let (start, end) = if quick {
+            (0, n)
+        } else {
+            (self.start, self.end)
+        };
+        if start >= end || end > n {
+            return;
+        }
+        let selected: Vec<_> = clips
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| which == 2 || *i == which)
+            .map(|(i, c)| (i, c.last(n).range(start, end)))
+            .collect();
+        self.busy = true;
+        self.status = "Сохранение…".into();
+        let (t, c) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let id = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let run = || -> Result<(), String> {
+                std::fs::create_dir_all(output()).map_err(|e| e.to_string())?;
+                for (i, clip) in selected {
+                    let p = output().join(format!("Rewind-{id}-{}.mp4", i + 1));
+                    capture::export(clip, &p.to_string_lossy())?
+                }
+                Ok(())
+            };
+            let msg = match run() {
+                Ok(()) => format!("Сохранено • {} с  /  Видео\\Rewind", end - start),
+                Err(e) => e,
+            };
+            post(&c, &t, Event::Done(msg));
+        });
+    }
+    fn toggle(&mut self, ctx: &egui::Context) {
+        self.visible = !self.visible;
+        if self.visible {
+            self.freeze();
+        } else {
+            self.clear()
+        }
+        ctx.send_viewport_cmd(V::Visible(self.visible));
+        if self.visible {
+            ctx.send_viewport_cmd(V::Focus)
+        }
+    }
+}
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Hot(id) => {
+                    if id == HotKey::new(Some(Modifiers::ALT), Code::Backslash).id() {
+                        self.toggle(ctx)
+                    } else if self.extra[0].id() == id {
+                        self.pause()
+                    } else if self.extra[1].id() == id {
+                        self.save(ctx, true)
+                    }
+                }
+                Event::Toggle => self.toggle(ctx),
+                Event::Pause => self.pause(),
+                Event::Quick => self.save(ctx, true),
+                Event::Exit => ctx.send_viewport_cmd(V::Close),
+                Event::Done(msg) => {
+                    self.busy = false;
+                    self.status = msg
+                }
+                Event::Thumb(g, i, data) => {
+                    if g == self.generation && data.len() == 480 * 270 * 3 {
+                        self.thumbs[i] = Some(ctx.load_texture(
+                            format!("screen{i}"),
+                            egui::ColorImage::from_rgb([480, 270], &data),
+                            Default::default(),
+                        ))
+                    }
+                }
+            }
+        }
+        if self.visible {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.toggle(ctx);
+                return;
+            }
+            if !self.cfg.paused
+                && self.available == 0
+                && self
+                    .rec
+                    .iter()
+                    .flatten()
+                    .any(|r| r.ring.lock().unwrap().stats().0 >= 1)
+            {
+                self.freeze()
+            }
+            if self.seek.is_some_and(|s| Instant::now() >= s) {
+                self.preview(ctx)
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.panel(ui)
+    }
+}
+fn main() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        centered: true,
+        persist_window: false,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([736., 532.])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+    eframe::run_native("Rewind", opts, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
+}
