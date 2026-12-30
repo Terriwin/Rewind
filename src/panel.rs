@@ -89,6 +89,12 @@ impl App {
                             self.editor.pause();
                             self.mixing = false;
                             self.settings = !self.settings;
+                            if self.settings {
+                                match startup::enabled() {
+                                    Ok(on) => self.startup_enabled = on,
+                                    Err(e) => self.status = e.to_string(),
+                                }
+                            }
                             self.draft = self.cfg.clone()
                         }
                         if ui
@@ -334,29 +340,38 @@ impl App {
     fn options(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("Запись экрана");
-            let mut flag = self.startup_enabled;
-            if ui
-                .add_enabled(
-                    self.smoke.is_none(),
-                    egui::Checkbox::new(&mut flag, "Запускать в трее при входе в Windows"),
-                )
-                .on_hover_text(
-                    "Сразу применяется. Запись или пауза восстанавливается автоматически.",
-                )
-                .changed()
-            {
-                match startup::set(flag) {
-                    Ok(()) => {
-                        self.startup_enabled = flag;
-                        self.status = if flag {
-                            "Автозапуск включён".into()
-                        } else {
-                            "Автозапуск выключен".into()
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let flag = self.startup_enabled;
+                let title = if flag {
+                    "Выключить автозапуск"
+                } else {
+                    "Включить автозапуск"
+                };
+                if ui
+                    .add_enabled(self.smoke.is_none(), Button::new(title))
+                    .on_hover_text(
+                        "Сразу применяется. Запись или пауза восстанавливается автоматически.",
+                    )
+                    .clicked()
+                {
+                    match startup::set(!flag) {
+                        Ok(()) => {
+                            self.startup_enabled = !flag;
+                            self.status = if !flag {
+                                "Автозапуск включён".into()
+                            } else {
+                                "Автозапуск выключен".into()
+                            }
                         }
+                        Err(e) => self.status = e.to_string(),
                     }
-                    Err(e) => self.status = e.to_string(),
                 }
-            }
+                ui.weak(if self.startup_enabled {
+                    "При входе в Windows: в трее"
+                } else {
+                    "Автозапуск выключен"
+                });
+            });
         });
         let d = &mut self.draft;
         for i in self.layout.order {
