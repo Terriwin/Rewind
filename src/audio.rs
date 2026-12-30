@@ -1,0 +1,279 @@
+use crate::wasapi::{self, MIC, SYSTEM, Stream};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+pub const MIC_NAME: &str = "Микрофон";
+pub const SYSTEM_NAME: &str = "Системный звук";
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Mode {
+    #[default]
+    Auto,
+    Selected,
+    Simple,
+}
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mode: Mode,
+    pub mic: bool,
+    pub excluded: BTreeSet<String>,
+    pub allowed: BTreeSet<String>,
+    pub mix: bool,
+    pub stems: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            mic: true,
+            excluded: Default::default(),
+            allowed: Default::default(),
+            mix: true,
+            stems: true,
+        }
+    }
+}
+impl Config {
+    pub fn records(&self, name: &str) -> bool {
+        if name == MIC_NAME {
+            return self.mic;
+        }
+        if name == SYSTEM_NAME {
+            return self.mode == Mode::Simple;
+        }
+        match self.mode {
+            Mode::Simple => false,
+            Mode::Auto => !self.excluded.contains(name),
+            Mode::Selected => self.allowed.contains(name),
+        }
+    }
+    pub fn set(&mut self, name: &str, yes: bool) {
+        if name == MIC_NAME {
+            self.mic = yes;
+            return;
+        }
+        let (set, insert) = if self.mode == Mode::Selected {
+            (&mut self.allowed, yes)
+        } else {
+            (&mut self.excluded, !yes)
+        };
+        if insert {
+            set.insert(name.into());
+        } else {
+            set.remove(name);
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Packet {
+    pub at: Instant,
+    pub samples: Arc<[i16]>,
+}
+pub type Snapshot = BTreeMap<String, Vec<Packet>>;
+#[derive(Default)]
+pub struct State {
+    pub active: BTreeSet<String>,
+    pub errors: BTreeMap<String, String>,
+    pub levels: BTreeMap<String, (Instant, u16)>,
+    tracks: BTreeMap<String, VecDeque<Packet>>,
+    pub bytes: usize,
+}
+impl State {
+    pub fn snapshot(&self) -> Snapshot {
+        self.tracks
+            .iter()
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(k, t)| (k.clone(), t.iter().cloned().collect()))
+            .collect()
+    }
+    fn push(&mut self, name: &str, at: Instant, data: &[i16]) {
+        let peak = data.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+        if peak == 0 {
+            return;
+        }
+        let entry = self.levels.entry(name.into()).or_insert((at, 0));
+        if entry.0.elapsed() > Duration::from_millis(100) || peak > entry.1 {
+            *entry = (at, peak)
+        }
+        self.bytes += std::mem::size_of_val(data);
+        self.tracks
+            .entry(name.into())
+            .or_default()
+            .push_back(Packet {
+                at,
+                samples: data.into(),
+            });
+    }
+    fn prune(&mut self) {
+        let oldest = Instant::now() - Duration::from_secs(302);
+        for t in self.tracks.values_mut() {
+            while t.front().is_some_and(|p| p.at < oldest) {
+                self.bytes -= t.pop_front().unwrap().samples.len() * 2;
+            }
+        }
+        self.tracks.retain(|_, t| !t.is_empty());
+    }
+}
+pub struct Engine {
+    pub state: Arc<Mutex<State>>,
+    tx: mpsc::Sender<Option<Config>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Engine {
+    pub fn start(config: Config) -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let shared = state.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            if let Err(e) = run(&shared, rx, config) {
+                shared
+                    .lock()
+                    .unwrap()
+                    .errors
+                    .insert("WASAPI".into(), e.to_string());
+            }
+        });
+        Self {
+            state,
+            tx,
+            worker: Some(worker),
+        }
+    }
+    pub fn update(&self, cfg: Config) {
+        let _ = self.tx.send(Some(cfg));
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.lock().unwrap().snapshot()
+    }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.tx.send(None);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+fn run(
+    shared: &Mutex<State>,
+    rx: mpsc::Receiver<Option<Config>>,
+    mut cfg: Config,
+) -> windows::core::Result<()> {
+    let _com = wasapi::Apartment::enter()?;
+    let mut streams = BTreeMap::<u32, (String, Stream)>::new();
+    let mut scan = Instant::now();
+    loop {
+        if Instant::now() >= scan {
+            let mut sources = if cfg.mode == Mode::Simple {
+                BTreeMap::from([(SYSTEM, SYSTEM_NAME.into())])
+            } else {
+                wasapi::sessions()?
+            };
+            sources.insert(MIC, MIC_NAME.into());
+            let mut errors = BTreeMap::new();
+            streams.retain(|id, (name, _)| sources.get(id) == Some(name) && cfg.records(name));
+            for (&id, name) in &sources {
+                if !cfg.records(name) || streams.contains_key(&id) {
+                    continue;
+                }
+                if streams.len() >= 16 {
+                    errors.insert(name.clone(), "Лимит 16 источников".into());
+                    continue;
+                }
+                match Stream::open(id) {
+                    Ok(s) => {
+                        streams.insert(id, (name.clone(), s));
+                    }
+                    Err(e) => {
+                        errors.insert(name.clone(), e.to_string());
+                    }
+                }
+            }
+            let mut state = shared.lock().unwrap();
+            state.active = sources.into_values().collect();
+            state.errors = errors;
+            state.prune();
+            scan = Instant::now() + Duration::from_millis(850);
+        }
+        streams.retain(|_, (name, stream)| {
+            let res = stream.read(|at, samples| shared.lock().unwrap().push(name, at, samples));
+            if let Err(e) = res {
+                shared
+                    .lock()
+                    .unwrap()
+                    .errors
+                    .insert(name.clone(), e.to_string());
+                false
+            } else {
+                true
+            }
+        });
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Some(c)) => {
+                cfg = c;
+                scan = Instant::now();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn routing() {
+        let mut cfg = Config::default();
+        assert!(cfg.records(MIC_NAME));
+        cfg.set("game", false);
+        assert!(!cfg.records("game"));
+        assert!(cfg.records("chat"));
+        assert!(!cfg.records(SYSTEM_NAME));
+        cfg.mode = Mode::Selected;
+        assert!(!cfg.records("chat"));
+        cfg.set("chat", true);
+        assert!(cfg.records("chat"));
+        cfg.mode = Mode::Simple;
+        assert!(!cfg.records("chat"));
+        assert!(cfg.records(SYSTEM_NAME));
+    }
+    #[test]
+    fn history() {
+        let mut s = State::default();
+        s.push("x", Instant::now() - Duration::from_secs(305), &[12, 12]);
+        let pin = s.snapshot();
+        s.prune();
+        assert_eq!(s.bytes, 0);
+        assert_eq!(&*pin["x"][0].samples, &[12, 12]);
+    }
+    #[test]
+    #[ignore = "Brief local WASAPI checks. No recordings written."]
+    fn live_inputs() {
+        let engine = Engine::start(Config::default());
+        thread::sleep(Duration::from_millis(1400));
+        {
+            let s = engine.state.lock().unwrap();
+            println!(
+                "automatic: {} sources, {} errors, {} non-silent tracks",
+                s.active.len(),
+                s.errors.len(),
+                s.tracks.len()
+            );
+            assert!(s.errors.is_empty(), "{:?}", s.errors.values());
+            assert!(s.active.contains(MIC_NAME));
+        }
+        engine.update(Config {
+            mode: Mode::Simple,
+            mic: false,
+            ..Config::default()
+        });
+        thread::sleep(Duration::from_millis(550));
+        let s = engine.state.lock().unwrap();
+        assert!(s.active.contains(SYSTEM_NAME));
+        assert!(s.errors.is_empty(), "{:?}", s.errors.values());
+    }
+}

@@ -1,0 +1,229 @@
+//! Windows audio endpoints and per-process loopback. Keep COM objects on the capture thread.
+use std::{
+    collections::BTreeMap,
+    mem::{ManuallyDrop, size_of},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::CloseHandle,
+        Media::Audio::*,
+        System::{
+            Com::{StructuredStorage::*, *},
+            Diagnostics::ToolHelp::*,
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+            Variant::VT_BLOB,
+        },
+    },
+    core::{self as wc, HRESULT, Interface, Ref, implement},
+};
+pub struct Apartment;
+impl Apartment {
+    pub fn enter() -> wc::Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Complete(mpsc::Sender<()>);
+impl IActivateAudioInterfaceCompletionHandler_Impl for Complete_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> wc::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+fn process_client(pid: u32) -> wc::Result<IAudioClient> {
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // The PROPVARIANT borrows stack data until activation completes.
+    let pv = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: std::ptr::from_mut(&mut params).cast(),
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    });
+    let (tx, rx) = mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = Complete(tx).into();
+    unsafe {
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*pv),
+            &handler,
+        )?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| wc::Error::new(HRESULT(0x800705B4u32 as i32), "Activation timeout"))?;
+        let (mut hr, mut obj) = (HRESULT(0), None);
+        op.GetActivateResult(&mut hr, &mut obj)?;
+        hr.ok()?;
+        obj.ok_or_else(wc::Error::empty)?.cast()
+    }
+}
+fn devices() -> wc::Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+pub fn sessions() -> wc::Result<BTreeMap<u32, String>> {
+    let mut names = BTreeMap::new();
+    let mut result = BTreeMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let mut item = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut item);
+        while ok.is_ok() {
+            let name = String::from_utf16_lossy(&item.szExeFile)
+                .trim_end_matches('\0')
+                .to_lowercase();
+            names.insert(item.th32ProcessID, (name, item.th32ParentProcessID));
+            ok = Process32NextW(snap, &mut item);
+        }
+        let _ = CloseHandle(snap);
+        let all = devices()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..all.GetCount()? {
+            let Ok(list) = all
+                .Item(i)
+                .and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+                .and_then(|m| m.GetSessionEnumerator())
+            else {
+                continue;
+            };
+            for j in 0..list.GetCount()? {
+                let Ok(session) = list.GetSession(j) else {
+                    continue;
+                };
+                if session.GetState()? == AudioSessionStateExpired {
+                    continue;
+                }
+                let Ok(mut pid) = session
+                    .cast::<IAudioSessionControl2>()
+                    .and_then(|s| s.GetProcessId())
+                else {
+                    continue;
+                };
+                let Some((name, _)) = names.get(&pid) else {
+                    continue;
+                };
+                // Collapse Chromium subprocesses to avoid recording a process tree twice.
+                for _ in 0..32 {
+                    let parent = names[&pid].1;
+                    if !names.get(&parent).is_some_and(|(n, _)| n == name) {
+                        break;
+                    }
+                    pid = parent;
+                }
+                if pid != std::process::id() && pid != 0 {
+                    result.insert(pid, name.clone());
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+pub const MIC: u32 = u32::MAX;
+pub const SYSTEM: u32 = 0;
+pub struct Stream {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    frequency: i64,
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+impl Stream {
+    pub fn open(pid: u32) -> wc::Result<Self> {
+        unsafe {
+            let client: IAudioClient = match pid {
+                MIC | SYSTEM => devices()?
+                    .GetDefaultAudioEndpoint(if pid == MIC { eCapture } else { eRender }, eConsole)?
+                    .Activate(CLSCTX_ALL, None)?,
+                _ => process_client(pid)?,
+            };
+            let format = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: 2,
+                nSamplesPerSec: 48000,
+                nAvgBytesPerSec: 192000,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                | if pid == MIC {
+                    0
+                } else {
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                };
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            let capture = client.GetService::<IAudioCaptureClient>()?;
+            let mut frequency = 0;
+            QueryPerformanceFrequency(&mut frequency)?;
+            client.Start()?;
+            Ok(Self {
+                client,
+                capture,
+                frequency,
+            })
+        }
+    }
+    pub fn read(&self, mut push: impl FnMut(Instant, &[i16])) -> wc::Result<()> {
+        unsafe {
+            while self.capture.GetNextPacketSize()? > 0 {
+                let (mut data, mut n, mut flags, mut pos) = (std::ptr::null_mut(), 0, 0, 0);
+                self.capture
+                    .GetBuffer(&mut data, &mut n, &mut flags, None, Some(&mut pos))?;
+                if n > 0 && !data.is_null() && flags & 2 == 0 {
+                    let mut now = 0;
+                    let _ = QueryPerformanceCounter(&mut now);
+                    let delta = (now as i128 * 10_000_000 / self.frequency as i128) - pos as i128;
+                    let age = if flags & 4 == 0 && (0..5_000_000).contains(&delta) {
+                        Duration::from_nanos(delta as u64 * 100)
+                    } else {
+                        Duration::from_secs_f64(n as f64 / 48000.)
+                    };
+                    let samples = std::slice::from_raw_parts(data.cast::<i16>(), n as usize * 2);
+                    push(Instant::now() - age, samples);
+                }
+                self.capture.ReleaseBuffer(n)?;
+            }
+        }
+        Ok(())
+    }
+}
+#[test]
+#[ignore = "Initializes local process loopback only"]
+fn activate() {
+    let _a = Apartment::enter().unwrap();
+    let s = Stream::open(std::process::id()).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    s.read(|_, _| {}).unwrap();
+    println!("Detected {} sessions", sessions().unwrap().len());
+}
