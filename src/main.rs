@@ -184,7 +184,7 @@ impl App {
                 .ok()
                 .and_then(|v| serde_json::from_slice(&v).ok())
                 .filter(|s: &Settings| {
-                    s.quick <= 2
+                    s.quick <= 3
                         && s.fps.iter().all(|f| [30, 60].contains(f))
                         && (16..=32).contains(&s.qp)
                 })
@@ -343,7 +343,7 @@ impl App {
         }
     }
     fn len(&self) -> usize {
-        if self.chosen == 2 {
+        if self.chosen >= 2 {
             self.frozen.iter().map(|c| c.0.len()).min().unwrap()
         } else {
             self.frozen[self.chosen].0.len()
@@ -358,7 +358,7 @@ impl App {
         } else {
             (self.frozen.clone(), self.chosen)
         };
-        let n = if which == 2 {
+        let n = if which >= 2 {
             clips.iter().map(|c| c.0.len()).min().unwrap()
         } else {
             clips[which].0.len()
@@ -375,10 +375,10 @@ impl App {
         if start >= end || end > n {
             return;
         }
-        let selected: Vec<_> = clips
+        let mut selected: Vec<_> = clips
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| which == 2 || *i == which)
+            .filter(|(i, _)| which >= 2 || *i == which)
             .map(|(i, c)| (i, c.last(n).range(start, end)))
             .collect();
         let mut tracks = if quick {
@@ -391,6 +391,9 @@ impl App {
         }
         let mix = self.cfg.sound.mix;
         let stems = self.cfg.sound.stems;
+        let order = self.layout.order;
+        let qp = self.cfg.qp;
+        let fps = self.cfg.fps;
         self.busy = true;
         self.status = "Сохранение…".into();
         let (t, c) = (self.tx.clone(), ctx.clone());
@@ -401,9 +404,42 @@ impl App {
                 .as_millis();
             let run = || -> Result<(), String> {
                 std::fs::create_dir_all(output()).map_err(|e| e.to_string())?;
+                if which == 3 {
+                    if selected[0].0 != order[0] {
+                        selected.swap(0, 1);
+                    }
+                    let right = selected.pop().unwrap().1;
+                    let left = selected.pop().unwrap().1;
+                    return mux::export(
+                        left,
+                        &output()
+                            .join(format!("Rewind-{id}-32x9.mp4"))
+                            .to_string_lossy(),
+                        &tracks,
+                        mix,
+                        stems,
+                        mux::Edit {
+                            right: Some(right),
+                            fps: fps[0].max(fps[1]),
+                            qp,
+                            ..Default::default()
+                        },
+                    );
+                }
                 for (i, clip) in selected {
                     let p = output().join(format!("Rewind-{id}-{}.mp4", i + 1));
-                    mux::export(clip, &p.to_string_lossy(), &tracks, mix, stems)?
+                    mux::export(
+                        clip,
+                        &p.to_string_lossy(),
+                        &tracks,
+                        mix,
+                        stems,
+                        mux::Edit {
+                            qp,
+                            fps: fps[i],
+                            ..Default::default()
+                        },
+                    )?
                 }
                 Ok(())
             };

@@ -60,7 +60,7 @@ impl App {
             .frozen
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.chosen == 2 || *i == self.chosen)
+            .filter(|(i, _)| self.chosen >= 2 || *i == self.chosen)
             .filter_map(|(_, c)| {
                 let base = c.0.len().checked_sub(length)?;
                 let start = c.0.get(base + self.start)?.end - std::time::Duration::from_secs(1);

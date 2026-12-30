@@ -141,7 +141,7 @@ impl App {
                                         C::GRAY,
                                     );
                                 }
-                                if self.chosen == i || self.chosen == 2 {
+                                if self.chosen == i || self.chosen >= 2 {
                                     ui.painter().rect_stroke(
                                         rect,
                                         7,
@@ -179,6 +179,15 @@ impl App {
                             .clicked()
                         {
                             self.select(2)
+                        }
+                        if ui
+                            .add_enabled(
+                                self.frozen.iter().all(|c| !c.0.is_empty()),
+                                Button::new("32:9").selected(self.chosen == 3),
+                            )
+                            .clicked()
+                        {
+                            self.select(3)
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(Text::new(clock(self.end - self.start)).size(20.).strong());
@@ -310,6 +319,7 @@ impl App {
                 ui.selectable_value(&mut d.quick, i, &self.layout.names[i]);
             }
             ui.selectable_value(&mut d.quick, 2, "Оба файла");
+            ui.selectable_value(&mut d.quick, 3, "32:9");
         });
         ui.separator();
         ui.label("Глобальные клавиши    /    Например, Alt+F8 или F10");
@@ -324,7 +334,7 @@ impl App {
         if action(ui, "Применить") && self.smoke.is_none() {
             if !d.enabled.contains(&true)
                 || (d.quick < 2 && !d.enabled[d.quick])
-                || (d.quick == 2 && !d.enabled.iter().all(|b| *b))
+                || (d.quick >= 2 && !d.enabled.iter().all(|b| *b))
             {
                 self.status = "Проверь экраны для быстрого отката".into();
                 return;

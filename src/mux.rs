@@ -1,5 +1,5 @@
 //! Feed just the selected PCM interval into FFmpeg over local Windows pipes.
-// No temporary audio files. Video is copied without re-encoding.
+// No temporary audio files. Whole-second single-screen cuts use stream copy.
 use crate::{
     audio::{Packet, Snapshot},
     buffer::Clip,
@@ -31,12 +31,12 @@ unsafe extern "system" {
     fn ConnectNamedPipe(handle: RawHandle, overlap: *mut std::ffi::c_void) -> i32;
     fn FlushFileBuffers(handle: RawHandle) -> i32;
 }
-struct Pipe {
-    path: String,
+pub(crate) struct Pipe {
+    pub path: String,
     handle: File,
 }
 impl Pipe {
-    fn open() -> io::Result<Self> {
+    pub fn open() -> io::Result<Self> {
         let path = format!(
             r"\\.\pipe\rewind-{}",
             std::hash::RandomState::new().hash_one(std::process::id())
@@ -64,13 +64,7 @@ impl Pipe {
             handle: unsafe { File::from_raw_handle(h) },
         })
     }
-    fn send(
-        mut self,
-        stop: Arc<AtomicBool>,
-        mut packets: Vec<Packet>,
-        start: Instant,
-        secs: usize,
-    ) -> io::Result<()> {
+    fn connect(&self, stop: &AtomicBool) -> io::Result<()> {
         while !stop.load(Ordering::Acquire) {
             if unsafe { ConnectNamedPipe(self.handle.as_raw_handle(), std::ptr::null_mut()) } != 0 {
                 break;
@@ -82,6 +76,37 @@ impl Pipe {
                 _ => return Err(e),
             }
         }
+        Ok(())
+    }
+    pub fn video(mut self, stop: Arc<AtomicBool>, clip: Clip) -> io::Result<()> {
+        self.connect(&stop)?;
+        for segment in clip.0 {
+            for block in segment.data.chunks(32768) {
+                let mut remaining = block;
+                while !remaining.is_empty() {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    match self.handle.write(remaining)? {
+                        0 => thread::sleep(Duration::from_millis(1)),
+                        n => remaining = &remaining[n..],
+                    }
+                }
+            }
+        }
+        unsafe {
+            FlushFileBuffers(self.handle.as_raw_handle());
+        }
+        Ok(())
+    }
+    fn send(
+        mut self,
+        stop: Arc<AtomicBool>,
+        mut packets: Vec<Packet>,
+        start: Instant,
+        secs: usize,
+    ) -> io::Result<()> {
+        self.connect(&stop)?;
         packets.sort_by_key(|p| p.at);
         let mut samples = vec![0i16; 96000];
         let mut head = 0;
@@ -119,7 +144,7 @@ impl Pipe {
         Ok(())
     }
 }
-fn place(out: &mut [i16], p: &Packet, from: Instant) {
+pub fn place(out: &mut [i16], p: &Packet, from: Instant) {
     let offset = if p.at >= from {
         p.at.duration_since(from).as_secs_f64()
     } else {
@@ -132,21 +157,32 @@ fn place(out: &mut [i16], p: &Packet, from: Instant) {
         *o = o.saturating_add(*s);
     }
 }
+#[derive(Default)]
+pub struct Edit {
+    pub right: Option<Clip>,
+    // Tenths of a second trimmed from the outer keyframe-aligned edges.
+    pub leading: usize,
+    pub trailing: usize,
+    pub fps: u32,
+    pub qp: u32,
+}
 pub fn export(
     clip: Clip,
     path: &str,
     tracks: &Snapshot,
     mix: bool,
     stems: bool,
+    edit: Edit,
 ) -> Result<(), String> {
-    encode(clip, Some(path), tracks, mix, stems).map(|_| ())
+    encode(clip, Some(path), tracks, mix, stems, edit).map(|_| ())
 }
 fn encode(
     clip: Clip,
     path: Option<&str>,
     tracks: &Snapshot,
-    mix: bool,
-    stems: bool,
+    mut mix: bool,
+    mut stems: bool,
+    edit: Edit,
 ) -> Result<Vec<u8>, String> {
     let secs = clip.0.len();
     let start = clip.0.first().ok_or("Empty clip")?.end - Duration::from_secs(1);
@@ -165,9 +201,16 @@ fn encode(
             (!frames.is_empty()).then_some((name, frames))
         })
         .collect();
-    if selected.is_empty() || (!mix && !stems) {
-        return capture::export(clip, path.ok_or("No audio to verify")?).map(|_| Vec::new());
+    let precise = edit.leading + edit.trailing > 0;
+    let wide = edit.right.is_some();
+    if selected.is_empty() {
+        mix = false;
+        stems = false;
     }
+    if !mix && !stems && !wide && !precise {
+        return capture::export(clip, path.ok_or("Missing output")?).map(|_| Vec::new());
+    }
+    let selected = if mix || stems { selected } else { Vec::new() };
     let mut pipes = vec![];
     let mut args = vec![];
     let mut labels = vec![];
@@ -194,12 +237,58 @@ fn encode(
         pipes.push((pipe, data));
     }
     let count = pipes.len();
-    args.extend(
-        [
-            "-map", "0:v:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        ]
-        .map(String::from),
-    );
+    let mut video = None;
+    if let Some(right) = edit.right {
+        let pipe = Pipe::open().map_err(|e| e.to_string())?;
+        args.extend(["-f", "mpegts", "-i", &pipe.path].map(String::from));
+        video = Some((pipe, right));
+        let fps = edit.fps;
+        let filter = format!(
+            "[0:v]setpts=PTS-STARTPTS,fps={fps},scale=1920:1080,setsar=1[l];[{}:v]setpts=PTS-STARTPTS,fps={fps},scale=1920:1080,setsar=1[r];[l][r]hstack=inputs=2:shortest=1[wide]",
+            count + 1
+        );
+        args.extend([
+            "-filter_complex".into(),
+            filter,
+            "-map".into(),
+            "[wide]".into(),
+        ]);
+    } else {
+        args.extend(["-map".into(), "0:v:0".into()]);
+    }
+    if wide || precise {
+        args.extend(
+            [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "constqp",
+                "-qp",
+                &edit.qp.to_string(),
+                "-pix_fmt",
+                "yuv420p",
+            ]
+            .map(String::from),
+        );
+        if precise {
+            args.extend([
+                "-ss".into(),
+                format!("{:.1}", edit.leading as f64 / 10.),
+                "-t".into(),
+                format!(
+                    "{:.1}",
+                    (secs * 10 - edit.leading - edit.trailing) as f64 / 10.
+                ),
+            ]);
+        }
+    } else {
+        args.extend(["-c:v".into(), "copy".into()]);
+    }
+    if count > 0 {
+        args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
+    }
     if mix {
         let inputs = (1..=count)
             .map(|i| format!("[{i}:a:0]"))
@@ -248,18 +337,24 @@ fn encode(
         );
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let writers: Vec<_> = pipes
+    let mut writers: Vec<_> = pipes
         .into_iter()
         .map(|(p, d)| {
             let token = stop.clone();
             thread::spawn(move || p.send(token, d, start, secs))
         })
         .collect();
+    if let Some((pipe, right)) = video {
+        let token = stop.clone();
+        writers.push(thread::spawn(move || pipe.video(token, right)));
+    }
     let result = capture::convert(clip, &args.iter().map(String::as_str).collect::<Vec<_>>());
     stop.store(true, Ordering::Release);
     let mut audio_result = Ok(());
     for w in writers {
-        if let Err(e) = w.join().map_err(|_| "Pipe worker failed")? {
+        if let Err(e) = w.join().map_err(|_| "Pipe worker failed")?
+            && !(precise && matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::Other))
+        {
             audio_result = Err(e.to_string())
         }
     }
@@ -283,7 +378,7 @@ mod tests {
         drop(rec);
         drop(audio);
         assert!(!tracks.is_empty(), "No audible source to test");
-        let bytes = encode(clip, None, &tracks, true, true).unwrap();
+        let bytes = encode(clip, None, &tracks, true, true, Edit::default()).unwrap();
         let mut probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -349,7 +444,7 @@ mod tests {
             );
         }
         let path = format!("target/mux-{}.mp4", std::process::id());
-        export(clip.clone(), &path, &tracks, true, true).unwrap();
+        export(clip.clone(), &path, &tracks, true, true, Edit::default()).unwrap();
         let out = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -399,7 +494,7 @@ mod tests {
             (false, true, "Game"),
             (false, false, ""),
         ] {
-            export(clip.clone(), &path, &tracks, mix, stems).unwrap();
+            export(clip.clone(), &path, &tracks, mix, stems, Edit::default()).unwrap();
             let out = std::process::Command::new("ffprobe")
                 .args([
                     "-v",
@@ -418,5 +513,61 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), labels);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+}
+#[test]
+#[ignore = "Uses NVENC to verify a 32:9 cut on synthetic inputs"]
+fn panorama() {
+    let rec = capture::Recorder::start(0, 30, 21, true).unwrap();
+    thread::sleep(Duration::from_millis(3650));
+    let clip = rec.clip().last(3);
+    drop(rec);
+    assert_eq!(clip.0.len(), 3);
+    let path = format!("target/wide-{}.mp4", std::process::id());
+    let mut audio = Snapshot::new();
+    audio.insert(
+        "Voice".into(),
+        vec![Packet {
+            at: clip.0[0].end - Duration::from_secs(1),
+            samples: vec![50; 288000].into(),
+        }],
+    );
+    for wide in [true, false] {
+        export(
+            clip.clone(),
+            &path,
+            &audio,
+            true,
+            true,
+            Edit {
+                right: wide.then(|| clip.clone()),
+                leading: 3,
+                trailing: 8,
+                fps: 30,
+                qp: 21,
+            },
+        )
+        .unwrap();
+        let out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,width,height,duration,nb_frames",
+                "-of",
+                "csv=p=0",
+                &path,
+            ])
+            .output()
+            .unwrap();
+        let info = String::from_utf8_lossy(&out.stdout);
+        println!("{info}");
+        assert!(info.contains(if wide {
+            "3840,1080,1.900000,57"
+        } else {
+            "480,270,1.900000,57"
+        }));
+        assert_eq!(info.matches("aac,1.900000").count(), 2);
+        std::fs::remove_file(&path).unwrap();
     }
 }
