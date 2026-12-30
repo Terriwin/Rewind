@@ -151,7 +151,8 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Обновить момент").clicked() {
-                            self.freeze()
+                            self.freeze();
+                            self.follow = false
                         }
                         if ui
                             .add_enabled(
@@ -178,6 +179,8 @@ impl App {
                                     .add(Slider::new(&mut val, 0..=n.max(1)).show_value(false))
                                     .changed()
                                 {
+                                    self.follow = false;
+                                    self.tail = !start;
                                     if start {
                                         self.start = val.min(self.end.saturating_sub(1))
                                     } else {
@@ -197,6 +200,8 @@ impl App {
                                 (300, "5 мин"),
                             ] {
                                 if ui.button(label).clicked() {
+                                    self.follow = false;
+                                    self.tail = false;
                                     self.end = n;
                                     self.start = n.saturating_sub(secs);
                                     self.seek = Some(Instant::now())
@@ -244,6 +249,8 @@ impl App {
             });
     }
     fn select(&mut self, i: usize) {
+        self.follow = false;
+        self.tail = false;
         self.chosen = i;
         self.start = 0;
         self.end = self.len();
@@ -282,7 +289,7 @@ impl App {
             });
         }
         ui.weak("Смена экрана, FPS или качества очистит историю. Звук пока не записывается.");
-        if action(ui, "Применить") {
+        if action(ui, "Применить") && self.smoke.is_none() {
             if !d.enabled.contains(&true)
                 || (d.quick < 2 && !d.enabled[d.quick])
                 || (d.quick == 2 && !d.enabled.iter().all(|b| *b))

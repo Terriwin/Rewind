@@ -74,7 +74,7 @@ enum Event {
 struct App {
     _tray: TrayIcon,
     keys: GlobalHotKeyManager,
-    extra: Vec<HotKey>,
+    extra: Vec<Option<HotKey>>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     cfg: Settings,
@@ -93,6 +93,10 @@ struct App {
     seek: Option<Instant>,
     busy: bool,
     protected: bool,
+    follow: bool,
+    tail: bool,
+    smoke: Option<Instant>,
+    checked: bool,
 }
 fn post(ctx: &egui::Context, tx: &Sender<Event>, event: Event) {
     let _ = tx.send(event);
@@ -160,10 +164,22 @@ impl App {
                 c.request_repaint();
             }
         }));
-        let cfg: Settings = std::fs::read(prefs())
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default();
+        let smoke = std::env::args()
+            .any(|a| a == "--self-test")
+            .then(Instant::now);
+        let cfg: Settings = if smoke.is_some() {
+            Settings::default()
+        } else {
+            std::fs::read(prefs())
+                .ok()
+                .and_then(|v| serde_json::from_slice(&v).ok())
+                .filter(|s: &Settings| {
+                    s.quick <= 2
+                        && s.fps.iter().all(|f| [30, 60].contains(f))
+                        && (16..=32).contains(&s.qp)
+                })
+                .unwrap_or_default()
+        };
         let mut a = Self {
             _tray: tray,
             keys,
@@ -185,6 +201,10 @@ impl App {
             generation: 0,
             seek: None,
             busy: false,
+            follow: true,
+            tail: false,
+            smoke,
+            checked: false,
             protected,
         };
         a.bind();
@@ -192,7 +212,7 @@ impl App {
         Ok(a)
     }
     fn bind(&mut self) {
-        for h in self.extra.drain(..) {
+        for h in self.extra.drain(..).flatten() {
             let _ = self.keys.unregister(h);
         }
         for s in &self.cfg.binds {
@@ -204,7 +224,7 @@ impl App {
             if !s.trim().is_empty() && h.is_none() {
                 self.status = format!("Недоступно сочетание {s}")
             }
-            self.extra.push(h.unwrap_or(HotKey::new(None, Code::F24)));
+            self.extra.push(h);
         }
     }
     fn clear(&mut self) {
@@ -218,11 +238,12 @@ impl App {
     }
     fn restart(&mut self) {
         self.clear();
+        self.follow = true;
         self.rec = Default::default();
         if !self.cfg.paused {
             for i in 0..2 {
                 if self.cfg.enabled[i] {
-                    match Recorder::start(i, self.cfg.fps[i], self.cfg.qp, false) {
+                    match Recorder::start(i, self.cfg.fps[i], self.cfg.qp, self.smoke.is_some()) {
                         Ok(r) => self.rec[i] = Some(r),
                         Err(e) => self.status = e,
                     }
@@ -239,7 +260,9 @@ impl App {
             "".into()
         };
         self.restart();
-        if let Err(e) = self.cfg.save() {
+        if self.smoke.is_none()
+            && let Err(e) = self.cfg.save()
+        {
             self.status = e.to_string()
         }
     }
@@ -260,6 +283,7 @@ impl App {
     }
     fn freeze(&mut self) {
         self.clear();
+        self.tail = false;
         self.frozen = self.snapshot();
         self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
         self.chosen = if self.frozen[0].0.is_empty() { 1 } else { 0 };
@@ -276,7 +300,11 @@ impl App {
                 continue;
             }
             let idx = n
-                .saturating_sub(self.len().saturating_sub(self.start))
+                .saturating_sub(self.len().saturating_sub(if self.tail {
+                    self.end.saturating_sub(1)
+                } else {
+                    self.start
+                }))
                 .min(n - 1);
             let part = clip.range(idx, idx + 1);
             let (t, c, g) = (self.tx.clone(), ctx.clone(), self.generation);
@@ -295,7 +323,7 @@ impl App {
         }
     }
     fn save(&mut self, ctx: &egui::Context, quick: bool) {
-        if self.busy {
+        if self.busy || self.smoke.is_some() {
             return;
         }
         let (clips, which) = if quick {
@@ -353,6 +381,7 @@ impl App {
         self.visible = !self.visible;
         if self.visible {
             self.freeze();
+            self.follow = self.available == 0;
         } else {
             self.clear()
         }
@@ -369,9 +398,9 @@ impl eframe::App for App {
                 Event::Hot(id) => {
                     if id == HotKey::new(Some(Modifiers::ALT), Code::Backslash).id() {
                         self.toggle(ctx)
-                    } else if self.extra[0].id() == id {
+                    } else if self.extra[0].is_some_and(|h| h.id() == id) {
                         self.pause()
-                    } else if self.extra[1].id() == id {
+                    } else if self.extra[1].is_some_and(|h| h.id() == id) {
                         self.save(ctx, true)
                     }
                 }
@@ -399,15 +428,45 @@ impl eframe::App for App {
                 self.toggle(ctx);
                 return;
             }
-            if !self.cfg.paused
-                && self.available == 0
-                && self
+            if !self.cfg.paused && self.follow {
+                let max = self
                     .rec
                     .iter()
                     .flatten()
-                    .any(|r| r.ring.lock().unwrap().stats().0 >= 1)
-            {
-                self.freeze()
+                    .map(|r| r.ring.lock().unwrap().stats().0)
+                    .max()
+                    .unwrap_or(0);
+                if max > self.available
+                    || (max > 1
+                        && self.frozen.iter().zip(&self.rec).any(|(c, r)| {
+                            c.0.is_empty()
+                                && r.as_ref()
+                                    .is_some_and(|r| r.ring.lock().unwrap().stats().0 > 0)
+                        }))
+                {
+                    let old = self.thumbs.clone();
+                    self.freeze();
+                    if self.available > 1 && old.iter().all(Option::is_some) {
+                        self.thumbs = old;
+                        self.seek = None;
+                    }
+                }
+            }
+            if let Some(s) = self.smoke {
+                if !self.checked && self.thumbs.iter().all(Option::is_some) && self.available >= 2 {
+                    self.pause();
+                    assert_eq!(self.available, 0);
+                    assert!(self.rec.iter().all(Option::is_none));
+                    assert!(self.frozen.iter().all(|c| c.0.is_empty()));
+                    self.checked = true;
+                    self.settings = true;
+                }
+                if s.elapsed().as_secs() > 6 {
+                    if !self.checked {
+                        std::process::exit(2)
+                    }
+                    ctx.send_viewport_cmd(V::Close)
+                }
             }
             if self.seek.is_some_and(|s| Instant::now() >= s) {
                 self.preview(ctx)
