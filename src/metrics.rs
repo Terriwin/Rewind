@@ -29,6 +29,9 @@ pub struct Monitor {
 }
 impl Monitor {
     pub fn start() -> Self {
+        Self::for_pid(std::process::id())
+    }
+    fn for_pid(root: u32) -> Self {
         let latest = Arc::new(Mutex::new(Sample::default()));
         let dest = latest.clone();
         let (tx, rx) = mpsc::channel::<()>();
@@ -38,7 +41,7 @@ impl Monitor {
             let mut last = Instant::now();
             loop {
                 let now = Instant::now();
-                let ids = children();
+                let ids = children(root);
                 let mut s = Sample::default();
                 let mut next = HashMap::new();
                 let mut delta = 0u64;
@@ -76,8 +79,7 @@ impl Monitor {
         Self { latest, _keep: tx }
     }
 }
-fn children() -> HashSet<u32> {
-    let id = std::process::id();
+fn children(id: u32) -> HashSet<u32> {
     let mut ids = HashSet::from([id]);
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -90,9 +92,13 @@ fn children() -> HashSet<u32> {
         let mut ok = Process32FirstW(snap, &mut ent);
         while ok.is_ok() {
             if ent.th32ParentProcessID == id
-                && String::from_utf16_lossy(&ent.szExeFile)
-                    .trim_end_matches('\0')
-                    .eq_ignore_ascii_case("ffmpeg.exe")
+                && matches!(
+                    String::from_utf16_lossy(&ent.szExeFile)
+                        .trim_end_matches('\0')
+                        .to_lowercase()
+                        .as_str(),
+                    "ffmpeg.exe" | "obs-browser-page.exe" | "obs-ffmpeg-mux.exe"
+                )
             {
                 ids.insert(ent.th32ProcessID);
             }
@@ -249,4 +255,42 @@ fn counters() {
     assert!(
         sample.ram > 0 && sample.cpu.is_some() && sample.enc.is_some() && sample.vram.is_some()
     );
+}
+#[test]
+#[ignore = "Live desktop benchmark, no video output. Set REWIND_BENCH_PID for an external reference process."]
+fn desktop_benchmark() {
+    let other = std::env::var("REWIND_BENCH_PID")
+        .ok()
+        .map(|x| x.parse::<u32>().unwrap());
+    let rec = other.is_none().then(|| {
+        crate::capture::Recorder::start(crate::display::detect().primary, 60, 23, false).unwrap()
+    });
+    let monitor = Monitor::for_pid(other.unwrap_or_else(std::process::id));
+    thread::sleep(Duration::from_secs(3));
+    let mut stats = Vec::new();
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(1030));
+        let s = *monitor.latest.lock().unwrap();
+        assert!(s.processes > 0);
+        stats.push(s);
+    }
+    let mean = |f: fn(&Sample) -> Option<f64>| {
+        let samples: Vec<_> = stats.iter().filter_map(f).collect();
+        samples.iter().sum::<f64>() / samples.len() as f64
+    };
+    println!(
+        "cpu={:.2} gpu={:.2} enc={:.2} RAM_MiB={:.1} VRAM_MiB={:.1} processes={}",
+        mean(|s| s.cpu),
+        mean(|s| s.gpu),
+        mean(|s| s.enc),
+        mean(|s| Some(s.ram as f64)) / 1048576.,
+        mean(|s| s.vram) / 1048576.,
+        stats.last().unwrap().processes
+    );
+    if let Some(r) = rec {
+        let frames = *r.stats.lock().unwrap();
+        println!("FFmpeg {frames:?}");
+        assert!(r.clip().0.len() >= 8 && r.error.lock().unwrap().is_empty());
+    }
+    assert!(mean(|s| s.enc) > 0.0, "Encoder activity missing");
 }

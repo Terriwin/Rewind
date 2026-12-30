@@ -105,6 +105,7 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    benchmark: bool,
     monitor: Option<metrics::Monitor>,
     show_resources: bool,
     startup_enabled: bool,
@@ -225,7 +226,20 @@ impl App {
         let smoke = std::env::args()
             .any(|a| a == "--self-test")
             .then(Instant::now);
-        let cfg: Settings = if smoke.is_some() {
+        let benchmark = smoke.is_none() && std::env::args().any(|a| a == "--benchmark-video");
+        let cfg: Settings = if benchmark {
+            let primary = display::detect().primary;
+            Settings {
+                enabled: [primary == 0, primary == 1],
+                qp: 23,
+                sound: audio::Config {
+                    mic: false,
+                    mode: audio::Mode::Selected,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        } else if smoke.is_some() {
             Settings {
                 english: std::env::args().any(|a| a == "--english"),
                 ..Settings::default()
@@ -246,8 +260,15 @@ impl App {
             }
         };
         language::set(cfg.english);
-        let tray_mode = std::env::args().any(|a| a == "--tray");
-        if smoke.is_none() {
+        let tray_mode = benchmark || std::env::args().any(|a| a == "--tray");
+        if benchmark {
+            let c = ctx.clone();
+            let t = tx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(17));
+                post(&c, &t, Event::Exit);
+            });
+        } else if smoke.is_none() {
             startup::listen(ctx.clone(), tx.clone());
         }
         if tray_mode
@@ -269,6 +290,7 @@ impl App {
         }
         let startup_enabled = startup::enabled().unwrap_or(false);
         let mut a = Self {
+            benchmark,
             monitor: None,
             show_resources: false,
             startup_enabled,
@@ -356,7 +378,7 @@ impl App {
         self.follow = true;
         self.rec = Default::default();
         self.engine = None;
-        if !self.cfg.paused && self.smoke.is_none() {
+        if !self.benchmark && !self.cfg.paused && self.smoke.is_none() {
             self.engine = Some(audio::Engine::start(self.cfg.sound.clone()));
         }
         if !self.cfg.paused {
@@ -584,6 +606,9 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
+            if self.benchmark && !matches!(event, Event::HideStartup | Event::Exit) {
+                continue;
+            }
             match event {
                 Event::Hot(id) => {
                     if id == HotKey::new(Some(Modifiers::ALT), Code::Backslash).id() {
@@ -756,7 +781,7 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let tray = arg("--tray");
+    let tray = arg("--tray") || arg("--benchmark-video");
     if !arg("--self-test") && !startup::single(tray).unwrap_or_else(|_| std::process::exit(1)) {
         return Ok(());
     }
