@@ -2,11 +2,11 @@ use crate::{App, metrics::Sample};
 use eframe::egui::{self, Color32 as C, RichText, Ui};
 fn size(bytes: f64) -> String {
     if bytes > 0. && bytes < 1048576. {
-        format!("{:.0} КБ", (bytes / 1024.).max(1.))
+        tr_format!("{:.0} КБ", "{:.0} KB", (bytes / 1024.).max(1.))
     } else if bytes >= 1073741824. {
-        format!("{:.2} ГБ", bytes / 1073741824.)
+        tr_format!("{:.2} ГБ", "{:.2} GB", bytes / 1073741824.)
     } else {
-        format!("{:.0} МБ", bytes / 1048576.)
+        tr_format!("{:.0} МБ", "{:.0} MB", bytes / 1048576.)
     }
 }
 fn pct(v: Option<f64>) -> String {
@@ -28,23 +28,42 @@ impl App {
             (
                 "CPU",
                 pct(s.cpu),
-                "Rewind и его FFmpeg. Доля всей мощности процессора.",
+                crate::language::tr(
+                    "Rewind и его FFmpeg. Доля всей мощности процессора.",
+                    "CPU usage by Rewind and its FFmpeg processes.",
+                ),
             ),
             (
                 "GPU",
                 pct(s.gpu),
-                "Самый занятый движок GPU, кроме видеокодирования.",
+                crate::language::tr(
+                    "Самый занятый движок GPU, кроме видеокодирования.",
+                    "Busiest GPU engine, excluding video encoding.",
+                ),
             ),
             (
                 "ENC",
                 pct(s.enc),
-                "Загрузка аппаратного кодировщика процессами Rewind.",
+                crate::language::tr(
+                    "Загрузка аппаратного кодировщика процессами Rewind.",
+                    "Video encoder usage by Rewind and its FFmpeg processes.",
+                ),
             ),
-            ("RAM", ram, "Сумма рабочих наборов Rewind и его FFmpeg."),
+            (
+                "RAM",
+                ram,
+                crate::language::tr(
+                    "Сумма рабочих наборов Rewind и его FFmpeg.",
+                    "Combined working sets of Rewind and its FFmpeg processes.",
+                ),
+            ),
             (
                 "VRAM",
                 s.vram.map(size).unwrap_or_else(|| "—".into()),
-                "Выделенная видеопамять по счётчикам Windows.",
+                crate::language::tr(
+                    "Выделенная видеопамять по счётчикам Windows.",
+                    "Dedicated video memory reported by Windows.",
+                ),
             ),
         ];
         egui::Frame::new()
@@ -72,9 +91,9 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(if self.show_resources {
-                                "Назад"
+                                crate::language::tr("Назад", "Back")
                             } else {
-                                "Подробнее"
+                                crate::language::tr("Подробнее", "Details")
                             })
                             .clicked()
                         {
@@ -138,9 +157,12 @@ impl App {
     pub fn resources(&self, ui: &mut Ui, s: Sample, ram: usize) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Запись в реальном времени")
-                    .size(17.)
-                    .strong(),
+                RichText::new(crate::language::tr(
+                    "Запись в реальном времени",
+                    "Live capture",
+                ))
+                .size(17.)
+                .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(format!(
@@ -153,7 +175,7 @@ impl App {
             egui::Frame::new().fill(C::from_gray(31)).inner_margin(10).corner_radius(7).show(ui,|ui|{
  ui.set_min_width(670.);
  let name=&self.layout.names[i];
- let Some(r)=&self.rec[i]else{ui.weak(format!("{name}    /    {}",if self.cfg.paused{"Пауза"}else{"Выключен"}));return};
+ let Some(r)=&self.rec[i]else{ui.weak(format!("{name}    /    {}",if self.cfg.paused{crate::language::tr("Пауза","Pause")}else{crate::language::tr("Выключен","Off")}));return};
  let (seconds,bytes)=r.ring.lock().unwrap().stats();
  let stats=*r.stats.lock().unwrap();
  let fresh=stats.at.is_some_and(|t|t.elapsed().as_secs()<3);
@@ -165,26 +187,40 @@ impl App {
  });
  ui.add(egui::ProgressBar::new(seconds as f32/300.).desired_width(670.).desired_height(5.).fill(C::from_gray(204)));
  if fresh{
- ui.label(format!("{:.1} FPS   /   {}       {:.2} Мбит/с       Пропуски  {}       Повторы  {}",stats.fps,self.cfg.fps[i],stats.mbps,stats.drops,stats.duplicates)).on_hover_text("Выход FFmpeg за последний интервал. Пропуски и повторы с начала текущей записи.");
- }else{ui.weak(if stats.at.is_none(){"Ожидание данных FFmpeg…"}else{"Нет свежих кадров"});}
+ ui.label(tr_format!("{:.1} FPS   /   {}       {:.2} Мбит/с       Пропуски  {}       Повторы  {}","{:.1} FPS   /   {}       {:.2} Mbps       Dropped  {}       Duplicated  {}",stats.fps,self.cfg.fps[i],stats.mbps,stats.drops,stats.duplicates)).on_hover_text(crate::language::tr("Выход FFmpeg за последний интервал. Пропуски и повторы с начала текущей записи.","Latest FFmpeg output interval. Dropped and duplicate frames since recording started."));
+ }else{ui.weak(if stats.at.is_none(){crate::language::tr("Ожидание данных FFmpeg…","Waiting for FFmpeg…")}else{crate::language::tr("Нет свежих кадров","No recent frames")});}
  });
         }
         ui.horizontal(|ui| {
-            ui.label(format!("Живой буфер   {}", size(ram as f64)));
+            ui.label(tr_format!(
+                "Живой буфер   {}",
+                "Live buffer   {}",
+                size(ram as f64)
+            ));
             let audio = self
                 .engine
                 .as_ref()
                 .map(|e| e.state.lock().unwrap().bytes)
                 .unwrap_or(0);
-            ui.weak(format!("из них звук   {}", size(audio as f64)));
+            ui.weak(tr_format!(
+                "из них звук   {}",
+                "Audio   {}",
+                size(audio as f64)
+            ));
         });
         if let Some((bytes, rough)) = self.estimate() {
-            ui.label(format!("Выбрано   {}       Оценка экспорта   ≈ {}{}",crate::editor::stamp(self.end-self.start),size(bytes),if rough{"   •   с перекодированием"}else{""})).on_hover_text("Оценка по сжатым фрагментам и выбранным дорожкам. Реальный размер зависит от контейнера и кодирования.");
+            ui.label(tr_format!("Выбрано   {}       Оценка экспорта   ≈ {}{}","Selected   {}       Estimated export   ≈ {}{}",crate::editor::stamp(self.end-self.start),size(bytes),if rough{crate::language::tr("   •   с перекодированием","   •   re-encoded")}else{""})).on_hover_text(crate::language::tr("Оценка по сжатым фрагментам и выбранным дорожкам. Реальный размер зависит от контейнера и кодирования.","Estimate based on compressed segments and selected audio. Actual size depends on encoding and container."));
         } else {
-            ui.weak("Нет выбранного фрагмента");
+            ui.weak(crate::language::tr(
+                "Нет выбранного фрагмента",
+                "No selection",
+            ));
         }
         ui.add_space(6.);
-        ui.weak("Показатели относятся к Rewind и его процессам FFmpeg. Прочерк означает, что данных нет.");
-        ui.weak("FPS и битрейт измеряются на выходе FFmpeg. Пропуски и повторы — с начала записи.");
+        ui.weak(crate::language::tr("Показатели относятся к Rewind и его процессам FFmpeg. Прочерк означает, что данных нет.","Metrics cover Rewind and its FFmpeg processes. A dash means data is unavailable."));
+        ui.weak(crate::language::tr(
+            "FPS и битрейт измеряются на выходе FFmpeg. Пропуски и повторы — с начала записи.",
+            "FPS and bitrate are measured at FFmpeg output. Frame counts cover this session.",
+        ));
     }
 }

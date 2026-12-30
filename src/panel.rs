@@ -63,25 +63,28 @@ impl App {
                     }
                     ui.add_space(16.);
                     ui.weak(if self.cfg.paused {
-                        "ПАУЗА".into()
+                        crate::language::tr("ПАУЗА", "PAUSED").into()
                     } else if !error.is_empty() {
-                        "СБОЙ ЗАХВАТА".into()
+                        crate::language::tr("СБОЙ ЗАХВАТА", "CAPTURE ERROR").into()
                     } else {
                         format!("REC   {}", clock(live))
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button("×")
-                            .on_hover_text("Скрыть в трей   Esc")
+                            .on_hover_text(crate::language::tr(
+                                "Скрыть в трей   Esc",
+                                "Hide to tray   Esc",
+                            ))
                             .clicked()
                         {
                             self.toggle(&ctx)
                         }
                         if ui
                             .button(if self.settings {
-                                "Назад"
+                                crate::language::tr("Назад", "Back")
                             } else {
-                                "Настройки"
+                                crate::language::tr("Настройки", "Settings")
                             })
                             .clicked()
                         {
@@ -99,9 +102,9 @@ impl App {
                         }
                         if ui
                             .button(if self.mixing {
-                                "К клипу"
+                                crate::language::tr("К клипу", "Clip")
                             } else {
-                                "Аудио"
+                                crate::language::tr("Аудио", "Audio")
                             })
                             .clicked()
                         {
@@ -112,11 +115,14 @@ impl App {
                         }
                         if ui
                             .button(if self.cfg.paused {
-                                "Продолжить"
+                                crate::language::tr("Продолжить", "Resume")
                             } else {
-                                "Пауза"
+                                crate::language::tr("Пауза", "Pause")
                             })
-                            .on_hover_text("Пауза очистит буфер")
+                            .on_hover_text(crate::language::tr(
+                                "Пауза очистит буфер",
+                                "Pausing clears the buffer",
+                            ))
                             .clicked()
                         {
                             self.pause()
@@ -155,9 +161,9 @@ impl App {
                                         rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         if !self.cfg.enabled[i] {
-                                            "Выключен"
+                                            crate::language::tr("Выключен", "Off")
                                         } else {
-                                            "Нет кадра"
+                                            crate::language::tr("Нет кадра", "No frame")
                                         },
                                         egui::FontId::proportional(14.),
                                         C::GRAY,
@@ -189,14 +195,18 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Обновить момент").clicked() {
+                        if ui
+                            .button(crate::language::tr("Обновить момент", "Refresh"))
+                            .clicked()
+                        {
                             self.freeze();
                             self.follow = false
                         }
                         if ui
                             .add_enabled(
                                 self.frozen.iter().all(|c| !c.0.is_empty()),
-                                Button::new("Оба файла").selected(self.chosen == 2),
+                                Button::new(crate::language::tr("Оба файла", "Two files"))
+                                    .selected(self.chosen == 2),
                             )
                             .clicked()
                         {
@@ -212,7 +222,10 @@ impl App {
                             self.select(3)
                         }
                         if ui
-                            .add_enabled(self.len() > 0, Button::new("Плеер"))
+                            .add_enabled(
+                                self.len() > 0,
+                                Button::new(crate::language::tr("Плеер", "Player")),
+                            )
                             .clicked()
                         {
                             self.edit()
@@ -223,13 +236,16 @@ impl App {
                                     .size(20.)
                                     .strong(),
                             );
-                            ui.weak("Длительность");
+                            ui.weak(crate::language::tr("Длительность", "Duration"));
                         });
                     });
                     let n = self.len() * 10;
                     ui.spacing_mut().slider_width = 525.;
                     ui.add_enabled_ui(n > 0, |ui| {
-                        for (name, start) in [("Начало", true), ("Конец", false)] {
+                        for (name, start) in [
+                            (crate::language::tr("Начало", "In"), true),
+                            (crate::language::tr("Конец", "Out"), false),
+                        ] {
                             ui.horizontal(|ui| {
                                 ui.add_sized([66., 22.], egui::Label::new(name));
                                 let mut val = if start { self.start } else { self.end };
@@ -255,11 +271,11 @@ impl App {
                         }
                         ui.horizontal(|ui| {
                             for (secs, label) in [
-                                (15, "15 с"),
-                                (30, "30 с"),
-                                (60, "1 мин"),
-                                (180, "3 мин"),
-                                (300, "5 мин"),
+                                (15, crate::language::tr("15 с", "15 s")),
+                                (30, crate::language::tr("30 с", "30 s")),
+                                (60, crate::language::tr("1 мин", "1 min")),
+                                (180, crate::language::tr("3 мин", "3 min")),
+                                (300, crate::language::tr("5 мин", "5 min")),
                             ] {
                                 if ui.button(label).clicked() {
                                     self.follow = false;
@@ -272,7 +288,8 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if action(ui, "Сохранить MP4") {
+                                    if action(ui, crate::language::tr("Сохранить MP4", "Save MP4"))
+                                    {
                                         self.save(&ctx, false)
                                     }
                                 },
@@ -282,11 +299,14 @@ impl App {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.weak(format!("Буфер  {} МБ", ram / 1048576));
+                    ui.weak(tr_format!("Буфер  {} МБ", "Buffer  {} MB", ram / 1048576));
                     let msg = if !error.is_empty() {
                         &error
                     } else if !self.protected {
-                        "Не удалось скрыть панель от захвата"
+                        crate::language::tr(
+                            "Не удалось скрыть панель от захвата",
+                            "Could not hide the overlay from capture",
+                        )
                     } else {
                         &self.status
                     };
@@ -297,14 +317,23 @@ impl App {
                             .map(|e| e.state.lock().unwrap().errors.len())
                             .unwrap_or(0);
                         if active > 0 {
-                            ui.colored_label(C::LIGHT_RED, format!("Аудио • ошибок {active}"));
+                            ui.colored_label(
+                                C::LIGHT_RED,
+                                tr_format!("Аудио • ошибок {active}", "Audio • {active} errors"),
+                            );
                         } else {
                             ui.weak(if self.cfg.paused {
-                                "Захват остановлен"
+                                crate::language::tr("Захват остановлен", "Capture stopped")
                             } else if self.cfg.sound.mic {
-                                "Микрофон вкл   /   Alt + \\"
+                                crate::language::tr(
+                                    "Микрофон вкл   /   Alt + \\",
+                                    "Mic on   /   Alt + \\",
+                                )
                             } else {
-                                "Микрофон выкл   /   Alt + \\"
+                                crate::language::tr(
+                                    "Микрофон выкл   /   Alt + \\",
+                                    "Mic off   /   Alt + \\",
+                                )
                             });
                         }
                     } else {
@@ -312,13 +341,13 @@ impl App {
                             .on_hover_text(msg);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Папка").clicked() {
+                        if ui.button(crate::language::tr("Папка", "Folder")).clicked() {
                             let _ = std::fs::create_dir_all(output());
                             let _ = std::process::Command::new("explorer.exe")
                                 .arg(output())
                                 .spawn();
                         }
-                        if ui.button("Выход").clicked() {
+                        if ui.button(crate::language::tr("Выход", "Exit")).clicked() {
                             ctx.send_viewport_cmd(V::Close)
                         }
                     });
@@ -338,42 +367,26 @@ impl App {
         self.seek = Some(Instant::now())
     }
     fn options(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Запись экрана");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let flag = self.startup_enabled;
-                let title = if flag {
-                    "Выключить автозапуск"
-                } else {
-                    "Включить автозапуск"
-                };
-                if ui
-                    .add_enabled(self.smoke.is_none(), Button::new(title))
-                    .on_hover_text(
-                        "Сразу применяется. Запись или пауза восстанавливается автоматически.",
-                    )
-                    .clicked()
-                {
-                    match startup::set(!flag) {
-                        Ok(()) => {
-                            self.startup_enabled = !flag;
-                            self.status = if !flag {
-                                "Автозапуск включён".into()
-                            } else {
-                                "Автозапуск выключен".into()
-                            }
-                        }
-                        Err(e) => self.status = e.to_string(),
-                    }
-                }
-                ui.weak(if self.startup_enabled {
-                    "При входе в Windows: в трее"
-                } else {
-                    "Автозапуск выключен"
-                });
-            });
-        });
+        ui.horizontal(|ui|{
+ ui.heading(crate::language::tr("Запись экрана","Capture"));
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+ let flag=self.startup_enabled;
+ let title=if flag{crate::language::tr("Выключить автозапуск","Disable startup")}else{crate::language::tr("Включить автозапуск","Enable startup")};
+ if ui.add_enabled(self.smoke.is_none(),Button::new(title)).on_hover_text(crate::language::tr("Сразу применяется. Запись или пауза восстанавливается автоматически.","Applies immediately. Rewind remembers whether recording was running or paused.")).clicked(){
+ match startup::set(!flag){
+ Ok(())=>{self.startup_enabled = !flag;self.status=if !flag{crate::language::tr("Автозапуск включён","Startup enabled").into()}else{crate::language::tr("Автозапуск выключен","Startup off").into()}},
+ Err(e)=>self.status=e.to_string()
+ }
+ }
+ ui.weak(if self.startup_enabled{crate::language::tr("При входе в Windows: в трее","Start in tray at sign-in")}else{crate::language::tr("Автозапуск выключен","Startup off")});
+ });
+ });
         let d = &mut self.draft;
+        ui.horizontal(|ui| {
+            ui.label(crate::language::tr("Язык", "Language"));
+            ui.selectable_value(&mut d.english, false, "Русский");
+            ui.selectable_value(&mut d.english, true, "English");
+        });
         for i in self.layout.order {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut d.enabled[i], &self.layout.names[i]);
@@ -383,34 +396,56 @@ impl App {
             });
         }
         ui.horizontal(|ui| {
-            ui.label("Качество NVENC");
+            ui.label(crate::language::tr("Качество NVENC", "NVENC quality"));
             ui.add(Slider::new(&mut d.qp, 16..=32).text("QP"));
-            ui.weak("Меньше — выше качество");
+            ui.weak(crate::language::tr(
+                "Меньше — выше качество",
+                "Lower values give higher quality",
+            ));
         });
         ui.horizontal(|ui| {
-            ui.label("Быстрый откат");
+            ui.label(crate::language::tr("Быстрый откат", "Quick save"));
             for i in self.layout.order {
                 ui.selectable_value(&mut d.quick, i, &self.layout.names[i]);
             }
-            ui.selectable_value(&mut d.quick, 2, "Оба файла");
+            ui.selectable_value(
+                &mut d.quick,
+                2,
+                crate::language::tr("Оба файла", "Two files"),
+            );
             ui.selectable_value(&mut d.quick, 3, "32:9");
         });
         ui.separator();
-        ui.label("Глобальные клавиши    /    Например, Alt+F8 или F10");
-        for (i, s) in ["Пауза и очистка", "Быстрый откат"].iter().enumerate()
+        ui.label(crate::language::tr(
+            "Глобальные клавиши    /    Например, Alt+F8 или F10",
+            "Global shortcuts    /    Example: Alt+F8 or F10",
+        ));
+        for (i, s) in [
+            crate::language::tr("Пауза и очистка", "Pause and clear"),
+            crate::language::tr("Быстрый откат", "Quick save"),
+        ]
+        .iter()
+        .enumerate()
         {
             ui.horizontal(|ui| {
                 ui.add_sized([150., 28.], egui::Label::new(*s));
                 ui.text_edit_singleline(&mut d.binds[i]);
             });
         }
-        ui.weak("Смена экрана, FPS или качества очистит историю.");
-        if action(ui, "Применить") && self.smoke.is_none() {
+        ui.weak(crate::language::tr(
+            "Смена экрана, FPS или качества очистит историю.",
+            "Changing displays, FPS or quality clears the buffer.",
+        ));
+        if action(ui, crate::language::tr("Применить", "Apply")) && self.smoke.is_none() {
             if !d.enabled.contains(&true)
                 || (d.quick < 2 && !d.enabled[d.quick])
                 || (d.quick >= 2 && !d.enabled.iter().all(|b| *b))
             {
-                self.status = "Проверь экраны для быстрого отката".into();
+                self.status = crate::language::tr(
+                    "Проверь экраны для быстрого отката",
+                    "Check the screens selected for quick save",
+                )
+                .into();
                 return;
             }
             let restart =
@@ -419,8 +454,12 @@ impl App {
                 self.status = e.to_string();
                 return;
             }
+            let changed = self.cfg.english != d.english;
             self.cfg = d.clone();
-            self.status = "Настройки сохранены".into();
+            if changed {
+                self.translate();
+            }
+            self.status = crate::language::tr("Настройки сохранены", "Settings saved").into();
             self.bind();
             if restart {
                 self.restart()

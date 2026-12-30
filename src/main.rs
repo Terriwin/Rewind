@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[macro_use]
+mod language;
 mod buffer;
 mod capture;
 mod display;
@@ -43,6 +45,8 @@ fn prefs() -> PathBuf {
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 struct Settings {
     #[serde(default)]
+    english: bool,
+    #[serde(default)]
     sound: audio::Config,
     enabled: [bool; 2],
     fps: [u32; 2],
@@ -54,6 +58,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            english: false,
             enabled: [true, true],
             sound: Default::default(),
             fps: [60, 60],
@@ -74,7 +79,10 @@ impl Settings {
         let s: Self = serde_json::from_slice(&data)?;
         if s.quick > 3 || !s.fps.iter().all(|f| [30, 60].contains(f)) || !(16..=32).contains(&s.qp)
         {
-            return Err(std::io::Error::other("Некорректные параметры записи"));
+            return Err(std::io::Error::other(crate::language::tr(
+                "Некорректные параметры записи",
+                "Invalid recording settings",
+            )));
         }
         Ok(s)
     }
@@ -109,6 +117,7 @@ struct App {
     mixing: bool,
     layout: display::Layout,
     _tray: TrayIcon,
+    items: Vec<MenuItem>,
     keys: GlobalHotKeyManager,
     extra: Vec<Option<HotKey>>,
     tx: Sender<Event>,
@@ -151,13 +160,22 @@ impl App {
         };
         let (tx, rx) = mpsc::channel();
         let menu = Menu::new();
+        let mut items = Vec::new();
         for (id, label) in [
             ("show", "Rewind    Alt + \\"),
-            ("pause", "Пауза / Продолжить"),
-            ("quick", "Сохранить откат"),
-            ("exit", "Выйти"),
+            (
+                "pause",
+                crate::language::tr("Пауза / Продолжить", "Pause / Resume"),
+            ),
+            (
+                "quick",
+                crate::language::tr("Сохранить откат", "Save replay"),
+            ),
+            ("exit", crate::language::tr("Выйти", "Exit")),
         ] {
-            menu.append(&MenuItem::with_id(id, label, true, None))?;
+            let item = MenuItem::with_id(id, label, true, None);
+            menu.append(&item)?;
+            items.push(item);
         }
         let mut rgba = vec![];
         for y in 0i32..32 {
@@ -191,7 +209,11 @@ impl App {
         let mut status = String::new();
         let toggle = HotKey::new(Some(Modifiers::ALT), Code::Backslash);
         if keys.register(toggle).is_err() {
-            status = "Alt + \\ занято. Открывай через трей.".into()
+            status = crate::language::tr(
+                "Alt + \\ занято. Открывай через трей.",
+                "Alt + \\ is busy. Open Rewind from the tray.",
+            )
+            .into()
         }
         let (c, t) = (ctx.clone(), tx.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
@@ -204,12 +226,18 @@ impl App {
             .any(|a| a == "--self-test")
             .then(Instant::now);
         let cfg: Settings = if smoke.is_some() {
-            Settings::default()
+            Settings {
+                english: std::env::args().any(|a| a == "--english"),
+                ..Settings::default()
+            }
         } else {
             match Settings::load(&prefs()) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    status = format!("Ошибка настроек • запись приостановлена: {e}");
+                    status = tr_format!(
+                        "Ошибка настроек • запись приостановлена: {e}",
+                        "Settings error • capture paused: {e}"
+                    );
                     Settings {
                         paused: true,
                         ..Default::default()
@@ -217,6 +245,7 @@ impl App {
                 }
             }
         };
+        language::set(cfg.english);
         let tray_mode = std::env::args().any(|a| a == "--tray");
         if smoke.is_none() {
             startup::listen(ctx.clone(), tx.clone());
@@ -248,6 +277,7 @@ impl App {
             editor: Default::default(),
             layout: display::detect(),
             _tray: tray,
+            items,
             keys,
             extra: vec![],
             tx,
@@ -277,9 +307,21 @@ impl App {
             checked: false,
             protected,
         };
+        a.translate();
         a.bind();
         a.restart();
         Ok(a)
+    }
+    fn translate(&mut self) {
+        language::set(self.cfg.english);
+        self.layout = display::detect();
+        for (item, label) in self.items.iter().skip(1).zip([
+            crate::language::tr("Пауза / Продолжить", "Pause / Resume"),
+            crate::language::tr("Сохранить откат", "Save replay"),
+            crate::language::tr("Выйти", "Exit"),
+        ]) {
+            item.set_text(label);
+        }
     }
     fn bind(&mut self) {
         for h in self.extra.drain(..).flatten() {
@@ -292,7 +334,7 @@ impl App {
                 .ok()
                 .filter(|h| self.keys.register(*h).is_ok());
             if !s.trim().is_empty() && h.is_none() {
-                self.status = format!("Недоступно сочетание {s}")
+                self.status = tr_format!("Недоступно сочетание {s}", "Shortcut unavailable: {s}")
             }
             self.extra.push(h);
         }
@@ -332,7 +374,7 @@ impl App {
         self.cfg.paused = !self.cfg.paused;
         self.draft.paused = self.cfg.paused;
         self.status = if self.cfg.paused {
-            "История очищена".into()
+            crate::language::tr("История очищена", "History cleared").into()
         } else {
             "".into()
         };
@@ -420,7 +462,11 @@ impl App {
             clips[which].0.len()
         };
         if n == 0 {
-            self.status = "Нет записи с выбранного экрана".into();
+            self.status = crate::language::tr(
+                "Нет записи с выбранного экрана",
+                "No recording for the selected screen",
+            )
+            .into();
             return;
         }
         let (start, end) = if quick {
@@ -451,7 +497,7 @@ impl App {
         let qp = self.cfg.qp;
         let fps = self.cfg.fps;
         self.busy = true;
-        self.status = "Сохранение…".into();
+        self.status = crate::language::tr("Сохранение…", "Saving…").into();
         let (t, c) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let id = SystemTime::now()
@@ -503,8 +549,9 @@ impl App {
                 Ok(())
             };
             let msg = match run() {
-                Ok(()) => format!(
+                Ok(()) => tr_format!(
                     "Сохранено • {}  /  Видео\\Rewind",
+                    "Saved • {}  /  Videos\\Rewind",
                     editor::stamp(end - start)
                 ),
                 Err(e) => e,
@@ -744,4 +791,16 @@ fn remember_pause() {
     startup::replace(&path, b"{").unwrap();
     assert!(Settings::load(&path).is_err());
     std::fs::remove_file(path).unwrap()
+}
+#[test]
+fn language_compatibility() {
+    let mut json = serde_json::to_value(Settings::default()).unwrap();
+    json.as_object_mut().unwrap().remove("english");
+    let mut old: Settings = serde_json::from_value(json).unwrap();
+    assert!(!old.english);
+    old.english = true;
+    old.paused = true;
+    let bytes = serde_json::to_vec(&old).unwrap();
+    let loaded: Settings = serde_json::from_slice(&bytes).unwrap();
+    assert!(loaded.english && loaded.paused);
 }

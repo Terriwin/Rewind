@@ -51,16 +51,20 @@ pub fn set(on: bool) -> io::Result<()> {
     if let Some(old) = read()?
         && old != cmd
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(crate::language::tr(
             "Имя Rewind в автозагрузке уже занято другой программой",
-        ));
+            "Another application owns the Rewind startup entry",
+        )));
     }
     if enabled()? == on {
         return Ok(());
     }
     let buf: Vec<_> = cmd.encode_utf16().chain([0]).collect();
     if buf.len() > 260 {
-        return Err(io::Error::other("Слишком длинный путь для автозапуска"));
+        return Err(io::Error::other(crate::language::tr(
+            "Слишком длинный путь для автозапуска",
+            "Startup path is too long",
+        )));
     }
     let rc = unsafe {
         if on {
@@ -80,7 +84,10 @@ pub fn set(on: bool) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
     if enabled()? != on {
-        return Err(io::Error::other("Не удалось проверить автозапуск"));
+        return Err(io::Error::other(crate::language::tr(
+            "Не удалось проверить автозапуск",
+            "Unable to verify startup",
+        )));
     }
     Ok(())
 }

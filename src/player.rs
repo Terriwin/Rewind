@@ -80,7 +80,13 @@ fn run(
     stop: &Arc<AtomicBool>,
     view: &Mutex<View>,
 ) -> Result<(), String> {
-    let start = req.left.0.first().ok_or("Нет видео")?.end - Duration::from_secs(1)
+    let start = req
+        .left
+        .0
+        .first()
+        .ok_or(crate::language::tr("Нет видео", "No video"))?
+        .end
+        - Duration::from_secs(1)
         + Duration::from_millis(req.offset as u64 * 100);
     let mut cmd = capture::ff();
     cmd.args([
@@ -156,7 +162,13 @@ fn run(
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(v) => break v,
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-            _ => return Err("Не удалось декодировать видео".into()),
+            _ => {
+                return Err(crate::language::tr(
+                    "Не удалось декодировать видео",
+                    "Unable to decode video",
+                )
+                .into());
+            }
         }
     };
     view.lock().unwrap().frame = Some(first);
@@ -170,7 +182,8 @@ fn run(
         match Speaker::open() {
             Ok(s) => Some(s),
             Err(e) => {
-                view.lock().unwrap().error = Some(format!("Вывод звука: {e}"));
+                view.lock().unwrap().error =
+                    Some(tr_format!("Вывод звука: {e}", "Audio output: {e}"));
                 None
             }
         }
@@ -183,7 +196,7 @@ fn run(
             s.pump(total, |cursor, samples| {
                 render_chunk(&audio, &mut head, start, cursor, samples);
             })
-            .map_err(|e| format!("Вывод звука: {e}"))?
+            .map_err(|e| tr_format!("Вывод звука: {e}", "Audio output: {e}"))?
         } else {
             (clock.elapsed().as_secs_f64() * 48000.) as u64
         };
@@ -196,7 +209,13 @@ fn run(
                     presented += 1
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => return Err("Поток кадров прерван".into()),
+                Err(_) => {
+                    return Err(crate::language::tr(
+                        "Поток кадров прерван",
+                        "Video stream interrupted",
+                    )
+                    .into());
+                }
             }
         }
         if let Some(f) = next {
@@ -211,7 +230,9 @@ fn run(
             break;
         }
         if clock.elapsed().as_secs_f64() > req.ticks as f64 / 10. + 2. {
-            return Err("Остановился вывод звука".into());
+            return Err(
+                crate::language::tr("Остановился вывод звука", "Audio output stalled").into(),
+            );
         }
         thread::sleep(Duration::from_millis(5));
     }

@@ -22,20 +22,24 @@ impl App {
             (BTreeSet::new(), BTreeMap::new(), BTreeMap::new())
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Микшер").size(18.).strong());
+            ui.label(
+                RichText::new(crate::language::tr("Микшер", "Mixer"))
+                    .size(18.)
+                    .strong(),
+            );
             ui.add_space(12.);
             for (mode, label) in [
-                (Mode::Auto, "Авто"),
-                (Mode::Selected, "Выборочно"),
-                (Mode::Simple, "Система"),
+                (Mode::Auto, crate::language::tr("Авто", "Auto")),
+                (Mode::Selected, crate::language::tr("Выборочно", "Selected")),
+                (Mode::Simple, crate::language::tr("Система", "System")),
             ] {
                 ui.selectable_value(&mut sound.mode, mode, label);
             }
         });
         ui.weak(match sound.mode{
- Mode::Simple=>"Весь звук основного устройства одной дорожкой. Исключения приложений здесь не действуют.",
- Mode::Auto=>"Все обнаруженные приложения. Отключи «Запись», чтобы запомнить исключение.",
- Mode::Selected=>"Только отмеченные приложения. Для выбора запусти воспроизведение в нужном приложении."
+ Mode::Simple=>crate::language::tr("Весь звук основного устройства одной дорожкой. Исключения приложений здесь не действуют.","One track from the default output. App exclusions do not apply in this mode."),
+ Mode::Auto=>crate::language::tr("Все обнаруженные приложения. Отключи «Запись», чтобы запомнить исключение.","All detected apps. Turn off Record to remember an exclusion."),
+ Mode::Selected=>crate::language::tr("Только отмеченные приложения. Для выбора запусти воспроизведение в нужном приложении.","Only checked apps. Start playback in an app to add it to the list.")
  });
         let mut names = active.clone();
         names.extend(self.pinned.keys().cloned());
@@ -51,10 +55,22 @@ impl App {
         names.sort_by_key(|s| s != MIC_NAME);
         let mut count = 0;
         ui.horizontal(|ui| {
-            ui.add_sized([224., 18.], egui::Label::new("Источник"));
-            ui.add_sized([140., 18.], egui::Label::new("Сейчас"));
-            ui.add_sized([128., 18.], egui::Label::new("Запись"));
-            ui.add_sized([128., 18.], egui::Label::new("В этот клип"));
+            ui.add_sized(
+                [224., 18.],
+                egui::Label::new(crate::language::tr("Источник", "Source")),
+            );
+            ui.add_sized(
+                [140., 18.],
+                egui::Label::new(crate::language::tr("Сейчас", "Level")),
+            );
+            ui.add_sized(
+                [128., 18.],
+                egui::Label::new(crate::language::tr("Запись", "Record")),
+            );
+            ui.add_sized(
+                [128., 18.],
+                egui::Label::new(crate::language::tr("В этот клип", "This clip")),
+            );
         });
         let bounds = self
             .frozen
@@ -98,7 +114,14 @@ impl App {
                         ui.add_sized(
                             [224., 28.],
                             egui::Label::new(
-                                RichText::new(name.trim_end_matches(".exe")).color(C::WHITE),
+                                RichText::new(match name.as_str() {
+                                    MIC_NAME => crate::language::tr("Микрофон", "Microphone"),
+                                    SYSTEM_NAME => {
+                                        crate::language::tr("Системный звук", "System audio")
+                                    }
+                                    _ => name.trim_end_matches(".exe"),
+                                })
+                                .color(C::WHITE),
                             )
                             .truncate(),
                         )
@@ -111,7 +134,11 @@ impl App {
                             .unwrap_or_default();
                         ui.allocate_ui(vec2(140., 24.), |ui| {
                             if let Some(msg) = errors.get(&name) {
-                                ui.colored_label(C::LIGHT_RED, "Ошибка").on_hover_text(msg);
+                                ui.colored_label(
+                                    C::LIGHT_RED,
+                                    crate::language::tr("Ошибка", "Error"),
+                                )
+                                .on_hover_text(msg);
                             } else if self.cfg.paused || !active.contains(&name) || !on {
                                 ui.weak("—");
                             } else {
@@ -130,7 +157,11 @@ impl App {
                                     enabled && name != SYSTEM_NAME,
                                     egui::Checkbox::new(
                                         &mut record,
-                                        if on { "Вкл" } else { "Выкл" },
+                                        if on {
+                                            crate::language::tr("Вкл", "On")
+                                        } else {
+                                            crate::language::tr("Выкл", "Off")
+                                        },
                                     ),
                                 )
                                 .changed()
@@ -140,9 +171,9 @@ impl App {
                         });
                         let mut include = has && !self.omit.contains(&name);
                         let label = if has {
-                            "Добавить"
+                            crate::language::tr("Добавить", "Include")
                         } else {
-                            "Нет звука"
+                            crate::language::tr("Нет звука", "No audio")
                         };
                         if ui
                             .add_enabled(has, egui::Checkbox::new(&mut include, label))
@@ -163,13 +194,20 @@ impl App {
             });
         ui.separator();
         ui.horizontal(|ui| {
-            ui.checkbox(&mut sound.mix, "Общий микс");
-            ui.checkbox(&mut sound.stems, "Отдельные дорожки");
+            ui.checkbox(
+                &mut sound.mix,
+                crate::language::tr("Общий микс", "Full mix"),
+            );
+            ui.checkbox(
+                &mut sound.stems,
+                crate::language::tr("Отдельные дорожки", "Separate tracks"),
+            );
             if !sound.mix && !sound.stems || count == 0 {
-                ui.weak("Клип без звука");
+                ui.weak(crate::language::tr("Клип без звука", "Silent clip"));
             } else {
-                ui.weak(format!(
+                ui.weak(tr_format!(
                     "Дорожек в MP4  {}",
+                    "MP4 tracks  {}",
                     usize::from(sound.mix) + usize::from(sound.stems) * count
                 ));
             }
@@ -177,7 +215,10 @@ impl App {
         if let Some(e) = errors.get("WASAPI") {
             ui.colored_label(C::LIGHT_RED, e);
         } else {
-            ui.weak("«Запись» действует на будущее. «В этот клип» меняет только текущий экспорт.");
+            ui.weak(crate::language::tr(
+                "«Запись» действует на будущее. «В этот клип» меняет только текущий экспорт.",
+                "Record affects future capture. This clip applies to the current export only.",
+            ));
         }
         if *sound != old {
             self.draft.sound = sound.clone();

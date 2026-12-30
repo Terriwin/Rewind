@@ -9,7 +9,10 @@ pub fn detect() -> Layout {
     let mut layout = Layout {
         order: [0, 1],
         primary: 0,
-        names: ["Экран 1".into(), "Экран 2".into()],
+        names: [
+            crate::language::tr("Экран 1", "Screen 1").into(),
+            crate::language::tr("Экран 2", "Screen 2").into(),
+        ],
     };
     let mut coords = [(0, 0), (1, 0)];
     // Use the same DXGI output indices as FFmpeg's ddagrab.
@@ -29,7 +32,7 @@ pub fn detect() -> Layout {
                 }
                 let name = String::from_utf16_lossy(&d.DeviceName);
                 if let Some(num) = name.trim_end_matches('\0').strip_prefix(r"\\.\DISPLAY") {
-                    layout.names[i] = format!("Экран {num}");
+                    layout.names[i] = tr_format!("Экран {num}", "Screen {num}");
                 }
             }
         }
@@ -37,13 +40,13 @@ pub fn detect() -> Layout {
     layout.order.sort_by_key(|&i| coords[i]);
     let [l, r] = layout.order;
     if coords[l].0 != coords[r].0 {
-        layout.names[l] = "Левый".into();
-        layout.names[r] = "Правый".into();
+        layout.names[l] = crate::language::tr("Левый", "Left").into();
+        layout.names[r] = crate::language::tr("Правый", "Right").into();
     } else {
-        layout.names[l] = "Верхний".into();
-        layout.names[r] = "Нижний".into();
+        layout.names[l] = crate::language::tr("Верхний", "Top").into();
+        layout.names[r] = crate::language::tr("Нижний", "Bottom").into();
     }
-    layout.names[layout.primary].push_str(" · основной");
+    layout.names[layout.primary].push_str(crate::language::tr(" · основной", " · primary"));
     layout
 }
 #[test]

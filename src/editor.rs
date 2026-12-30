@@ -151,7 +151,7 @@ impl App {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Подготовка видео…",
+                crate::language::tr("Подготовка видео…", "Loading video…"),
                 egui::FontId::proportional(14.),
                 C::GRAY,
             );
@@ -169,11 +169,11 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .button(if self.editor.playing() {
-                    "Пауза"
+                    crate::language::tr("Пауза", "Pause")
                 } else {
-                    "Пуск"
+                    crate::language::tr("Пуск", "Play")
                 })
-                .on_hover_text("Пробел")
+                .on_hover_text(crate::language::tr("Пробел", "Space"))
                 .clicked()
             {
                 self.toggle_play()
@@ -187,11 +187,11 @@ impl App {
             ui.monospace(format!("{} / {}", stamp(self.editor.pos), stamp(n)));
             if ui
                 .button(if self.editor.muted {
-                    "Звук выкл"
+                    crate::language::tr("Звук выкл", "Muted")
                 } else {
-                    "Звук вкл"
+                    crate::language::tr("Звук вкл", "Sound on")
                 })
-                .on_hover_text("Только предпросмотр")
+                .on_hover_text(crate::language::tr("Только предпросмотр", "Preview only"))
                 .clicked()
             {
                 self.editor.muted = !self.editor.muted;
@@ -203,7 +203,7 @@ impl App {
                 ui.weak(if self.chosen == 3 {
                     "32:9"
                 } else if self.chosen == 2 {
-                    "Два файла"
+                    crate::language::tr("Два файла", "Two files")
                 } else {
                     &self.layout.names[self.chosen]
                 });
@@ -273,7 +273,11 @@ impl App {
         }
         ui.horizontal(|ui| {
             if ui
-                .button(format!("I   Начало   {}", stamp(self.start)))
+                .button(tr_format!(
+                    "I   Начало   {}",
+                    "I   In   {}",
+                    stamp(self.start)
+                ))
                 .clicked()
                 || mark_in
             {
@@ -281,30 +285,44 @@ impl App {
                 self.start = self.editor.pos.min(self.end - 1)
             }
             if ui
-                .button(format!("O   Конец   {}", stamp(self.end)))
+                .button(tr_format!(
+                    "O   Конец   {}",
+                    "O   Out   {}",
+                    stamp(self.end)
+                ))
                 .clicked()
                 || mark_out
             {
                 self.editor.pause();
                 self.end = self.editor.pos.max(self.start + 1).min(n)
             }
-            if ui.button("Всё").clicked() {
+            if ui.button(crate::language::tr("Всё", "All")).clicked() {
                 self.start = 0;
                 self.end = n;
                 self.editor.seek_to(0)
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.monospace(format!("Выбрано  {}", stamp(self.end - self.start)));
+                ui.monospace(tr_format!(
+                    "Выбрано  {}",
+                    "Selected  {}",
+                    stamp(self.end - self.start)
+                ));
             });
         });
         ui.horizontal(|ui| {
-            if ui.button("К экранам").clicked() {
+            if ui
+                .button(crate::language::tr("К экранам", "Screens"))
+                .clicked()
+            {
                 self.editor.pause();
                 self.editor.open = false;
                 self.tail = false;
                 self.seek = Some(Instant::now())
             }
-            if ui.button("С начала фрагмента").clicked() {
+            if ui
+                .button(crate::language::tr("С начала фрагмента", "Play from start"))
+                .clicked()
+            {
                 self.editor.pos = self.start;
                 self.decode(true)
             }
@@ -313,7 +331,7 @@ impl App {
                     .add_enabled(
                         !self.busy,
                         egui::Button::new(
-                            egui::RichText::new("Сохранить MP4")
+                            egui::RichText::new(crate::language::tr("Сохранить MP4", "Save MP4"))
                                 .strong()
                                 .color(C::BLACK),
                         )
