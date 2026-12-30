@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod buffer;
 mod capture;
+mod display;
 mod panel;
 use buffer::Clip;
 use capture::Recorder;
@@ -50,7 +51,7 @@ impl Default for Settings {
             fps: [60, 60],
             qp: 21,
             paused: false,
-            quick: 0,
+            quick: display::detect().primary,
             binds: Default::default(),
         }
     }
@@ -72,6 +73,7 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    layout: display::Layout,
     _tray: TrayIcon,
     keys: GlobalHotKeyManager,
     extra: Vec<Option<HotKey>>,
@@ -181,6 +183,7 @@ impl App {
                 .unwrap_or_default()
         };
         let mut a = Self {
+            layout: display::detect(),
             _tray: tray,
             keys,
             extra: vec![],
@@ -286,7 +289,12 @@ impl App {
         self.tail = false;
         self.frozen = self.snapshot();
         self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
-        self.chosen = if self.frozen[0].0.is_empty() { 1 } else { 0 };
+        let p = self.layout.primary;
+        self.chosen = if self.frozen[p].0.is_empty() {
+            1 - p
+        } else {
+            p
+        };
         self.end = self.frozen[self.chosen].0.len();
         self.seek = Some(Instant::now());
     }
@@ -379,6 +387,9 @@ impl App {
     }
     fn toggle(&mut self, ctx: &egui::Context) {
         self.visible = !self.visible;
+        if self.visible {
+            self.layout = display::detect();
+        }
         if self.visible {
             self.freeze();
             self.follow = self.available == 0;

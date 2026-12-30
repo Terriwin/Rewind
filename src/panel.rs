@@ -94,7 +94,7 @@ impl App {
                     self.options(ui)
                 } else {
                     ui.horizontal(|ui| {
-                        for i in 0..2 {
+                        for i in self.layout.order {
                             ui.vertical(|ui| {
                                 ui.set_width(339.);
                                 let (rect, res) =
@@ -135,9 +135,8 @@ impl App {
                                     .selectable_label(
                                         self.chosen == i,
                                         format!(
-                                            "Экран {}     •     {} fps",
-                                            i + 1,
-                                            self.cfg.fps[i]
+                                            "{}     •     {} fps",
+                                            self.layout.names[i], self.cfg.fps[i]
                                         ),
                                     )
                                     .clicked()
@@ -259,9 +258,9 @@ impl App {
     fn options(&mut self, ui: &mut Ui) {
         ui.heading("Запись экрана");
         let d = &mut self.draft;
-        for i in 0..2 {
+        for i in self.layout.order {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enabled[i], format!("Экран {}", i + 1));
+                ui.checkbox(&mut d.enabled[i], &self.layout.names[i]);
                 for fps in [30, 60] {
                     ui.selectable_value(&mut d.fps[i], fps, format!("{fps} fps"));
                 }
@@ -274,10 +273,10 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("Быстрый откат");
-            for (i, name) in ["Экран 1", "Экран 2", "Оба файла"].iter().enumerate()
-            {
-                ui.selectable_value(&mut d.quick, i, *name);
+            for i in self.layout.order {
+                ui.selectable_value(&mut d.quick, i, &self.layout.names[i]);
             }
+            ui.selectable_value(&mut d.quick, 2, "Оба файла");
         });
         ui.separator();
         ui.label("Глобальные клавиши    /    Например, Alt+F8 или F10");
