@@ -1,0 +1,224 @@
+use crate::buffer::*;
+use std::{
+    io::{BufReader, Read},
+    os::windows::process::CommandExt,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::Instant,
+};
+pub fn ff() -> Command {
+    let mut c = Command::new("ffmpeg.exe");
+    c.creation_flags(0x08000000)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    c
+}
+pub struct Recorder {
+    child: Child,
+    pub ring: Arc<Mutex<Ring>>,
+    reader: Option<thread::JoinHandle<()>>,
+    pub error: Arc<Mutex<String>>,
+}
+impl Recorder {
+    pub fn start(index: usize, fps: u32, qp: u32, synthetic: bool) -> Result<Self, String> {
+        let input = if synthetic {
+            format!("testsrc2=size=480x270:rate={fps}")
+        } else {
+            format!("ddagrab=output_idx={index}:framerate={fps}")
+        };
+        let mut c = ff();
+        if synthetic {
+            c.arg("-re");
+        }
+        c.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &input,
+            "-an",
+            "-c:v",
+            if synthetic { "libx264" } else { "h264_nvenc" },
+        ]);
+        if synthetic {
+            c.args(["-preset", "ultrafast", "-sc_threshold", "0"]);
+        } else {
+            c.args([
+                "-preset",
+                "p4",
+                "-tune",
+                "ll",
+                "-rc",
+                "constqp",
+                "-qp",
+                &qp.to_string(),
+                "-no-scenecut",
+                "1",
+            ]);
+        }
+        let mut child = c
+            .args([
+                "-r",
+                &fps.to_string(),
+                "-fps_mode",
+                "cfr",
+                "-bf",
+                "0",
+                "-g",
+                &fps.to_string(),
+                "-forced-idr",
+                "1",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-f",
+                "mpegts",
+                "-pat_period",
+                "3600",
+                "-sdt_period",
+                "3600",
+                "-muxdelay",
+                "0",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut stream = BufReader::with_capacity(TS * 256, child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        let ring = Arc::new(Mutex::new(Ring::default()));
+        let shared = ring.clone();
+        let error = Arc::new(Mutex::new(String::new()));
+        let fault = error.clone();
+        thread::spawn(move || {
+            let mut msg = String::new();
+            let _ = stderr.read_to_string(&mut msg);
+            if !msg.is_empty() {
+                *fault.lock().unwrap() = msg;
+            }
+        });
+        let fault = error.clone();
+        let reader = thread::spawn(move || {
+            let mut p = [0u8; TS];
+            while stream.read_exact(&mut p).is_ok() {
+                if let Err(e) = shared.lock().unwrap().packet(&p, Instant::now()) {
+                    *fault.lock().unwrap() = e.to_string();
+                    break;
+                }
+            }
+            let mut e = fault.lock().unwrap();
+            if e.is_empty() {
+                *e = "Capture ended".into()
+            }
+        });
+        Ok(Self {
+            child,
+            ring,
+            reader: Some(reader),
+            error,
+        })
+    }
+    pub fn clip(&self) -> Clip {
+        self.ring.lock().unwrap().snapshot()
+    }
+}
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(t) = self.reader.take() {
+            let _ = t.join();
+        }
+    }
+}
+pub fn convert(clip: Clip, args: &[&str]) -> Result<Vec<u8>, String> {
+    if clip.0.is_empty() {
+        return Err("Empty buffer".into());
+    }
+    let mut child = ff()
+        .args(["-f", "mpegts", "-i", "pipe:0"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let input = child.stdin.take().unwrap();
+    let writer = thread::spawn(move || clip.write(input));
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let result = writer.join().unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    if args.contains(&"copy") {
+        result.map_err(|e| e.to_string())?
+    }
+    Ok(out.stdout)
+}
+pub fn export(clip: Clip, path: &str) -> Result<(), String> {
+    convert(clip, &["-map", "0:v:0", "-c:v", "copy", "-n", path]).map(|_| ())
+}
+pub fn preview(clip: Clip) -> Result<Vec<u8>, String> {
+    convert(
+        clip,
+        &[
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=480:270",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ],
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn synthetic_roundtrip() {
+        let rec = Recorder::start(0, 30, 22, true).unwrap();
+        thread::sleep(std::time::Duration::from_millis(3750));
+        let clip = rec.clip();
+        assert_eq!(clip.0.len(), 3, "{}", rec.error.lock().unwrap());
+        drop(rec);
+        assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
+        let path = format!("target/test-{}.mp4", std::process::id());
+        export(clip.last(2), &path).unwrap();
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=nb_frames",
+                "-of",
+                "csv=p=0",
+                &path,
+            ])
+            .output()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "60");
+    }
+}
+#[test]
+#[ignore = "Reads both local displays for five seconds, decodes in memory only"]
+fn two_displays() {
+    let a = Recorder::start(0, 60, 21, false).unwrap();
+    let b = Recorder::start(1, 60, 21, false).unwrap();
+    thread::sleep(std::time::Duration::from_millis(5500));
+    for r in [&a, &b] {
+        let c = r.clip();
+        println!(
+            "segments / bytes {:?}, errors {}",
+            r.ring.lock().unwrap().stats(),
+            r.error.lock().unwrap()
+        );
+        assert!((3..=6).contains(&c.0.len()));
+        assert_eq!(preview(c.last(1)).unwrap().len(), 480 * 270 * 3);
+    }
+}

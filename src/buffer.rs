@@ -1,0 +1,100 @@
+use std::{
+    collections::VecDeque,
+    io::{self, Write},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+// FFmpeg emits a PAT before every IDR. A segment begins with the transport
+// headers, so a snapshot can be fed directly to a fresh demuxer.
+pub const TS: usize = 188;
+const LIMIT: usize = 1536 * 1024 * 1024;
+#[derive(Clone)]
+pub struct Segment {
+    pub data: Arc<[u8]>,
+    pub end: Instant,
+}
+#[derive(Default)]
+pub struct Ring {
+    full: VecDeque<Segment>,
+    building: Vec<u8>,
+    bytes: usize,
+}
+#[derive(Default, Clone)]
+pub struct Clip(pub Vec<Segment>);
+impl Ring {
+    pub fn packet(&mut self, p: &[u8], now: Instant) -> io::Result<()> {
+        if p.len() != TS || p[0] != 0x47 {
+            return Err(io::Error::other("Invalid MPEG-TS packet"));
+        }
+        if p[1] & 0x5f == 0x40 && p[2] == 0 && !self.building.is_empty() {
+            // The very first SDT may precede the first PAT.
+            if self.building.len() > TS {
+                self.bytes += self.building.len();
+                self.full.push_back(Segment {
+                    data: std::mem::take(&mut self.building).into(),
+                    end: now,
+                });
+                while self.full.len() > 300 || self.bytes > LIMIT {
+                    self.bytes -= self.full.pop_front().unwrap().data.len();
+                }
+            } else {
+                self.building.clear()
+            }
+        }
+        if self.building.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::other("Missing keyframes"));
+        }
+        self.building.extend_from_slice(p);
+        Ok(())
+    }
+    pub fn snapshot(&self) -> Clip {
+        Clip(self.full.iter().cloned().collect())
+    }
+    pub fn stats(&self) -> (usize, usize) {
+        (self.full.len(), self.bytes + self.building.len())
+    }
+}
+impl Clip {
+    pub fn last(&self, n: usize) -> Self {
+        Self(self.0[self.0.len().saturating_sub(n)..].to_vec())
+    }
+    pub fn range(&self, start: usize, end: usize) -> Self {
+        Self(self.0[start..end].to_vec())
+    }
+    pub fn write(&self, mut w: impl Write) -> io::Result<()> {
+        for s in &self.0 {
+            w.write_all(&s.data)?
+        }
+        Ok(())
+    }
+    pub fn align(&mut self, cut: Instant) {
+        self.0.retain(|s| s.end <= cut + Duration::from_millis(500));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_and_pinned() {
+        let mut r = Ring::default();
+        let mut p = [0u8; TS];
+        p[0] = 0x47;
+        p[1] = 0x40;
+        let mut saved = Clip::default();
+        for i in 0..410 {
+            p[3] = i as u8;
+            for pid in [0, 1] {
+                p[2] = pid;
+                r.packet(&p, Instant::now()).unwrap()
+            }
+            if i == 4 {
+                saved = r.snapshot().range(1, 3)
+            }
+        }
+        assert_eq!(r.stats().0, 300);
+        assert_eq!(saved.0[0].data[3], 1);
+        assert_eq!(r.snapshot().last(30).0.len(), 30);
+        assert!(r.packet(&[0; TS], Instant::now()).is_err());
+    }
+}
