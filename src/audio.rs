@@ -111,7 +111,10 @@ impl State {
         });
     }
     fn prune(&mut self) {
-        let oldest = Instant::now() - Duration::from_secs(302);
+        self.prune_at(Instant::now());
+    }
+    fn prune_at(&mut self, now: Instant) {
+        let oldest = now - Duration::from_secs(302);
         for t in self.tracks.values_mut() {
             while t.front().is_some_and(|p| p.at < oldest) {
                 self.bytes -= t.pop_front().unwrap().samples.len() * 2;
@@ -304,4 +307,47 @@ fn old_audio_and_levels_are_released() {
     assert!(weak.upgrade().is_some());
     drop(pinned);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+#[ignore = "Accelerated half-hour with six synthetic stereo tracks. Around 350 MiB of RAM."]
+fn audio_soak() {
+    let mut state = State::default();
+    let origin = Instant::now();
+    let names = ["1", "2", "3", "4", "5", "mic"];
+    let mut pinned = None;
+    let mut checks = 0;
+    let frame = [1i16; 960];
+    for second in 0..1800 {
+        let time = origin + Duration::from_secs(second);
+        for n in 0..100 {
+            let at = time + Duration::from_millis(n * 10);
+            for name in names {
+                state.push(name, at, &frame);
+            }
+        }
+        state.prune_at(time + Duration::from_secs(1));
+        let expected = (second + 1).min(302) as usize * 6 * 192000;
+        assert_eq!(state.bytes, expected);
+        if second >= 302 && second % 60 == 0 {
+            let snapshot = state.snapshot();
+            let oldest = Arc::downgrade(&snapshot["1"][0].samples);
+            if let Some((weak, old)) = pinned.take() {
+                let weak: std::sync::Weak<[i16]> = weak;
+                assert_eq!(weak.strong_count(), 1);
+                drop(old);
+                assert!(weak.upgrade().is_none());
+                checks += 1;
+            }
+            pinned = Some((oldest, snapshot));
+        }
+    }
+    println!(
+        "{} bytes in six tracks. {checks} pinned intervals released",
+        state.bytes
+    );
+    drop(pinned);
+    state.prune_at(origin + Duration::from_secs(2200));
+    assert_eq!(state.bytes, 0);
+    assert!(state.tracks.is_empty());
 }

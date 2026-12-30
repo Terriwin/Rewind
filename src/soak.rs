@@ -76,3 +76,65 @@ fn dual_monitor_soak() {
     println!("after {:?}, stale samples {faults}", usage(pid));
     assert_eq!(faults, 0);
 }
+#[test]
+#[ignore = "Repeated dual preview seeks on synthetic clips, without capturing or playing sound"]
+fn cancel_preview_soak() {
+    use crate::player::{Player, Request};
+    use std::sync::Arc;
+    let rec = Recorder::start(0, 30, 21, true).unwrap();
+    thread::sleep(Duration::from_millis(3300));
+    let clip = rec.clip().last(2);
+    drop(rec);
+    assert_eq!(clip.0.len(), 2);
+    let marker = Arc::downgrade(&clip.0[0].data);
+    let pid = std::process::id();
+    let ctx = eframe::egui::Context::default();
+    let mut handles = 0;
+    for cycle in 0..=4 {
+        for seek in 0..12 {
+            let p = Player::spawn(
+                ctx.clone(),
+                Request {
+                    left: clip.clone(),
+                    right: Some(clip.clone()),
+                    audio: vec![],
+                    offset: seek % 10,
+                    ticks: 10,
+                    play: true,
+                },
+                0,
+            );
+            if seek % 3 == 0 {
+                let begin = Instant::now();
+                loop {
+                    let view = p.view.lock().unwrap();
+                    assert!(view.error.is_none(), "{:?}", view.error);
+                    if view.frame.is_some() {
+                        break;
+                    }
+                    drop(view);
+                    assert!(begin.elapsed() < Duration::from_secs(6));
+                    thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                thread::sleep(Duration::from_millis(25))
+            }
+            drop(p);
+        }
+        let begin = Instant::now();
+        while marker.strong_count() > 1 && begin.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(50))
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(marker.strong_count(), 1);
+        let (private, h) = usage(pid);
+        println!("{} seeks, private {private}, handles {h}", 12 * (cycle + 1));
+        if cycle == 0 {
+            handles = h
+        } else {
+            assert!(h <= handles + 6, "Preview handles accumulating");
+        }
+    }
+    drop(clip);
+    assert!(marker.upgrade().is_none());
+}
