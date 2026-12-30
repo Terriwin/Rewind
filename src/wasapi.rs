@@ -149,6 +149,7 @@ pub struct Stream {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     frequency: i64,
+    next: std::cell::Cell<Option<Instant>>,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
@@ -191,6 +192,7 @@ impl Stream {
                 client,
                 capture,
                 frequency,
+                next: Default::default(),
             })
         }
     }
@@ -210,7 +212,20 @@ impl Stream {
                         Duration::from_secs_f64(n as f64 / 48000.)
                     };
                     let samples = std::slice::from_raw_parts(data.cast::<i16>(), n as usize * 2);
-                    push(Instant::now() - age, samples);
+                    // Keep packet boundaries sample-contiguous despite small QPC jitter.
+                    let stamp = Instant::now() - age;
+                    let at = self
+                        .next
+                        .get()
+                        .filter(|t| {
+                            flags & 1 == 0
+                                && t.duration_since(stamp).max(stamp.duration_since(*t))
+                                    < Duration::from_millis(1)
+                        })
+                        .unwrap_or(stamp);
+                    self.next
+                        .set(Some(at + Duration::from_secs_f64(n as f64 / 48000.)));
+                    push(at, samples);
                 }
                 self.capture.ReleaseBuffer(n)?;
             }

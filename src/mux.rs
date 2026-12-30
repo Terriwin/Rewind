@@ -139,6 +139,15 @@ pub fn export(
     mix: bool,
     stems: bool,
 ) -> Result<(), String> {
+    encode(clip, Some(path), tracks, mix, stems).map(|_| ())
+}
+fn encode(
+    clip: Clip,
+    path: Option<&str>,
+    tracks: &Snapshot,
+    mix: bool,
+    stems: bool,
+) -> Result<Vec<u8>, String> {
     let secs = clip.0.len();
     let start = clip.0.first().ok_or("Empty clip")?.end - Duration::from_secs(1);
     let end = start + Duration::from_secs(secs as u64);
@@ -157,7 +166,7 @@ pub fn export(
         })
         .collect();
     if selected.is_empty() || (!mix && !stems) {
-        return capture::export(clip, path);
+        return capture::export(clip, path.ok_or("No audio to verify")?).map(|_| Vec::new());
     }
     let mut pipes = vec![];
     let mut args = vec![];
@@ -224,7 +233,20 @@ pub fn export(
             if i == 0 { "default" } else { "0" }.into(),
         ]);
     }
-    args.extend(["-n".into(), path.into()]);
+    if let Some(path) = path {
+        args.extend(["-n".into(), path.into()]);
+    } else {
+        args.extend(
+            [
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "pipe:1",
+            ]
+            .map(String::from),
+        );
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let writers: Vec<_> = pipes
         .into_iter()
@@ -241,12 +263,58 @@ pub fn export(
             audio_result = Err(e.to_string())
         }
     }
-    result?;
-    audio_result
+    let bytes = result?;
+    audio_result?;
+    Ok(bytes)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Live DXGI and WASAPI integration. Decoded only in RAM."]
+    fn live_mux() {
+        let audio = crate::audio::Engine::start(Default::default());
+        let rec = capture::Recorder::start(0, 60, 21, false).unwrap();
+        thread::sleep(Duration::from_millis(4400));
+        let clip = rec.clip().last(3);
+        assert_eq!(clip.0.len(), 3);
+        let tracks = audio.snapshot();
+        drop(rec);
+        drop(audio);
+        assert!(!tracks.is_empty(), "No audible source to test");
+        let bytes = encode(clip, None, &tracks, true, true).unwrap();
+        let mut probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,nb_read_packets",
+                "-count_packets",
+                "-of",
+                "csv=p=0",
+                "pipe:0",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = probe.stdin.take().unwrap();
+        let send = thread::spawn(move || {
+            let _ = input.write_all(&bytes);
+        });
+        let out = probe.wait_with_output().unwrap();
+        send.join().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        println!("{text}");
+        assert!(text.contains("h264,180"));
+        for line in text.lines().filter(|l| l.starts_with("aac,")) {
+            let packets = line.split_once(',').unwrap().1.parse::<usize>().unwrap();
+            assert!((140..=143).contains(&packets));
+        }
+        assert!(text.matches("aac").count() >= 2);
+    }
     #[test]
     fn trim_stereo() {
         let from = Instant::now();
