@@ -242,3 +242,85 @@ fn activate() {
     s.read(|_, _| {}).unwrap();
     println!("Detected {} sessions", sessions().unwrap().len());
 }
+
+// Playback uses the default endpoint, with the same stereo format as the history.
+pub struct Speaker {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    capacity: u32,
+    submitted: u64,
+    _apt: Apartment,
+}
+impl Speaker {
+    pub fn open() -> wc::Result<Self> {
+        let apt = Apartment::enter()?;
+        unsafe {
+            let client: IAudioClient = devices()?
+                .GetDefaultAudioEndpoint(eRender, eConsole)?
+                .Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: 2,
+                nSamplesPerSec: 48000,
+                nAvgBytesPerSec: 192000,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                1_200_000,
+                0,
+                &format,
+                None,
+            )?;
+            let render = client.GetService::<IAudioRenderClient>()?;
+            Ok(Self {
+                capacity: client.GetBufferSize()?,
+                client,
+                render,
+                submitted: 0,
+                _apt: apt,
+            })
+        }
+    }
+    pub fn pump(&mut self, total: u64, mut mix: impl FnMut(u64, &mut [i16])) -> wc::Result<u64> {
+        unsafe {
+            let padding = self.client.GetCurrentPadding()?;
+            let played = self.submitted.saturating_sub(padding as u64);
+            let n = (self.capacity - padding).min(total.saturating_sub(self.submitted) as u32);
+            if n > 0 {
+                let p = self.render.GetBuffer(n)?;
+                let pcm = std::slice::from_raw_parts_mut(p.cast::<i16>(), n as usize * 2);
+                pcm.fill(0);
+                mix(self.submitted, pcm);
+                self.render.ReleaseBuffer(n, 0)?;
+                if self.submitted == 0 {
+                    self.client.Start()?
+                }
+                self.submitted += n as u64;
+            }
+            Ok(played)
+        }
+    }
+}
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+#[test]
+#[ignore = "Opens the default output with silent samples"]
+fn silent_render() {
+    let mut s = Speaker::open().unwrap();
+    for _ in 0..50 {
+        if s.pump(9600, |_, _| {}).unwrap() == 9600 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("Output clock stalled");
+}

@@ -592,4 +592,5 @@ fn main() -> eframe::Result {
 }
 mod audio;
 mod mux;
+mod player;
 mod wasapi;
