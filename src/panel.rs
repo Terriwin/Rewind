@@ -88,13 +88,7 @@ impl Default for Design {
         Self {
             right: false,
             clear: 0,
-            list: vec![
-                Widget::Screen,
-                Widget::Trim,
-                Widget::Audio,
-                Widget::Mic,
-                Widget::Pause,
-            ],
+            list: vec![Widget::Screen, Widget::Trim, Widget::Audio, Widget::Mic],
             foot: vec![Widget::Load],
         }
     }
@@ -111,6 +105,12 @@ impl Design {
             });
         }
         self.clear = self.clear.min(100);
+        // An untouched earlier default follows the new one.
+        let mut old = Self::default();
+        old.list.push(Widget::Pause);
+        if (&self.list, &self.foot) == (&old.list, &old.foot) {
+            self.list.pop();
+        }
     }
     pub fn has(&self, w: Widget) -> bool {
         self.list.contains(&w) || self.foot.contains(&w)
@@ -153,6 +153,8 @@ pub struct View {
     pub open: Option<Widget>,
     pub drag: Option<Widget>,
     pub opened: Option<Instant>,
+    /// Sliding away. True keeps an unfinished edit for a quick return.
+    pub closing: Option<(Instant, bool)>,
     pub flash: Option<Instant>,
     pub space: Option<u64>,
     pub unbound: Option<String>,
@@ -217,11 +219,14 @@ impl App {
         look::set_clear(clear);
         // The lowest layer: a click on the game closes the overlay.
         let away = ui.interact(full, ui.scope_id().with("away"), Sense::click());
-        if away.clicked() {
+        if away.clicked() && self.view.closing.is_none() {
             self.toggle(&ctx);
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.escape(&ctx) {
+        if self.view.closing.is_none()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && self.escape(&ctx)
+        {
             return;
         }
         let slide = self
@@ -232,9 +237,39 @@ impl App {
         if slide < 1. {
             ctx.request_repaint();
         }
-        let hidden = WIDTH * (1. - slide.min(1.)).powi(3);
+        // The same way back, a little faster.
+        let away = self
+            .view
+            .closing
+            .map(|(t, keep)| (t.elapsed().as_secs_f32() / 0.13, keep));
+        if let Some((part, keep)) = away {
+            if part >= 1. {
+                self.finish_closing(&ctx, keep);
+                return;
+            }
+            ctx.request_repaint();
+        }
         let right = self.cfg.panel.right;
         let width = WIDTH.min(full.width());
+        let target = if self.editor.open {
+            TRIM.min(full.width() - width)
+        } else {
+            0.
+        };
+        let grown = if self.smoke.is_some() {
+            target
+        } else {
+            // While the panel itself is moving, the editor is simply part of it.
+            let time = if slide < 1. { 0. } else { 0.2 };
+            ctx.animate_value_with_time(ui.scope_id().with("trim"), target, time)
+        };
+        let hidden = match away {
+            Some((part, _)) => {
+                let shelf = if self.view.edit { SHELF } else { 0. };
+                (width + grown.max(shelf)) * part * part
+            }
+            None => width * (1. - slide.min(1.)).powi(3),
+        };
         // Everything beside the panel grows towards the middle of the screen.
         let beside = |from: f32, width: f32| {
             let a = from - hidden;
@@ -254,16 +289,6 @@ impl App {
         ui.painter()
             .rect_filled(main, 0, look::surface(look::SOLID, 0.));
         ui.interact(main, ui.scope_id().with("main"), Sense::click());
-        let target = if self.editor.open {
-            TRIM.min(full.width() - width)
-        } else {
-            0.
-        };
-        let grown = if self.smoke.is_some() {
-            target
-        } else {
-            ctx.animate_value_with_time(ui.scope_id().with("trim"), target, 0.2)
-        };
         if grown > 1. {
             let rect = beside(width, grown);
             ui.interact(rect, ui.scope_id().with("trim-back"), Sense::click());
@@ -288,6 +313,11 @@ impl App {
         let mut child = zone(ui, main, "column");
         self.column(&mut child, main);
         self.dragging(&ctx, main);
+        if away.is_some() {
+            // Nothing can be pressed on the way out.
+            ui.interact(full, ui.scope_id().with("closing"), Sense::click());
+            return;
+        }
         if self.prefs.is_some() {
             ui.painter().rect_filled(full, 0, C::from_black_alpha(166));
             if ui
@@ -1153,8 +1183,8 @@ impl App {
     }
     pub fn focus_lost(&mut self, ctx: &egui::Context) {
         // Another window is in front. A transparent full-screen window must not eat its clicks.
-        if self.visible {
-            self.hide(ctx);
+        if self.visible && self.view.closing.is_none() {
+            self.close(ctx, true);
         }
     }
     pub fn remember_game(&mut self) {
@@ -1213,14 +1243,22 @@ pub fn source(ui: &mut Ui, indent: f32, name: &str, level: f32, on: &mut bool) -
 fn widgets_move_between_zones() {
     use Widget::*;
     let mut d = Design::default();
-    d.step(Pause, true);
-    assert_eq!((d.list.len(), &d.foot[..]), (4, &[Pause, Load][..]));
-    d.step(Pause, false);
+    d.step(Mic, true);
+    assert_eq!((d.list.len(), &d.foot[..]), (3, &[Mic, Load][..]));
+    d.step(Mic, false);
     assert_eq!(d, Design::default());
     d.place(Mic, true, 9);
     assert_eq!(d.foot, [Load, Mic]);
     d.place(Screen, false, 1);
-    assert_eq!(d.list, [Trim, Screen, Audio, Pause]);
+    assert_eq!(d.list, [Trim, Screen, Audio]);
+    d.place(Pause, false, 9);
+    let own = d.clone();
+    d.repair();
+    assert_eq!(d, own);
+    let mut old = Design::default();
+    old.list.push(Pause);
+    old.repair();
+    assert_eq!(old, Design::default());
     d.remove(Load);
     assert!(!d.has(Load) && d.has(Mic));
     let mut broken: Design =

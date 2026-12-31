@@ -53,8 +53,9 @@ impl App {
         if std::env::args().any(|a| a == "--blink") {
             let phase = s.start.elapsed().as_millis() / 400;
             if phase >= 3 && self.visible != phase.is_multiple_of(2) {
-                if self.visible {
-                    self.hide(ctx);
+                if self.view.closing.is_some() {
+                } else if self.visible {
+                    self.toggle(ctx);
                 } else {
                     self.cover();
                     self.reveal(ctx);

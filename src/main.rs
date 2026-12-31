@@ -53,12 +53,19 @@ enum OverlayCapture {
 /// Keep a shown window off the screen until it has something to show. Windows would
 /// otherwise present its blank surface first, a white flash over the whole monitor.
 fn cloak(hwnd: isize, on: bool) {
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    dwm(
+        hwnd,
+        windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAK as u32,
+        on,
+    );
+}
+fn dwm(hwnd: isize, attribute: u32, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let value = i32::from(on);
     unsafe {
         DwmSetWindowAttribute(
             hwnd as _,
-            DWMWA_CLOAK as u32,
+            attribute,
             (&raw const value).cast(),
             size_of::<i32>() as u32,
         );
@@ -419,6 +426,12 @@ impl App {
             .apply(hwnd)
             .unwrap_or(OverlayCapture::Unknown);
         cloak(hwnd, true);
+        // The panel slides by itself. Windows would add its minimize animation on top.
+        dwm(
+            hwnd,
+            windows_sys::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            true,
+        );
         let (tx, rx) = mpsc::channel();
         let menu = Menu::new();
         let mut items = Vec::new();
@@ -1190,6 +1203,7 @@ impl App {
         self.focused = false;
         self.hidden_at = None;
         self.view.opened = Some(Instant::now());
+        self.view.closing = None;
         self.cloaked = Some(0);
         cloak(self.hwnd, true);
         if self.smoke.is_none() {
@@ -1208,7 +1222,10 @@ impl App {
     }
     /// Leave the screen but keep an unfinished edit for a quick return.
     fn hide(&mut self, ctx: &egui::Context) {
+        // Off the screen first, so nothing else of the hiding is ever seen.
+        cloak(self.hwnd, true);
         self.visible = false;
+        self.view.closing = None;
         self.hidden_at = Some(Instant::now());
         self.monitor = None;
         self.view.drag = None;
@@ -1225,13 +1242,26 @@ impl App {
         ctx.send_viewport_cmd(V::Visible(false));
     }
     fn toggle(&mut self, ctx: &egui::Context) {
-        if self.visible {
-            self.hide(ctx);
+        if !self.visible {
+            self.reveal(ctx);
+        } else if self.view.closing.take().is_some() {
+            // Pressed again on the way out: come back.
+            self.view.opened = Some(Instant::now());
+        } else {
+            self.close(ctx, false);
+        }
+    }
+    fn close(&mut self, ctx: &egui::Context, keep: bool) {
+        self.view.drag = None;
+        self.view.closing = Some((Instant::now(), keep));
+        ctx.request_repaint();
+    }
+    fn finish_closing(&mut self, ctx: &egui::Context, keep: bool) {
+        self.hide(ctx);
+        if !keep {
             self.close_settings();
             self.view.edit = false;
             self.clear();
-        } else {
-            self.reveal(ctx);
         }
     }
 }
@@ -1277,6 +1307,7 @@ impl eframe::App for App {
                 }
                 Event::Show => {
                     self.hide_after_paint = false;
+                    self.view.closing = None;
                     if self.visible {
                         self.focus(ctx)
                     } else {
@@ -1288,6 +1319,7 @@ impl eframe::App for App {
                 Event::Quick => self.save(ctx, true),
                 Event::Exit => self.quit(ctx),
                 Event::OpenPreferences => {
+                    self.view.closing = None;
                     if !self.visible {
                         self.reveal(ctx);
                     }
