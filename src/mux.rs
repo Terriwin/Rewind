@@ -722,3 +722,84 @@ fn nvenc_formats() {
         }
     }
 }
+
+#[test]
+#[ignore = "Generate three synthetic MP4 fixtures under target for manual NLE checks"]
+fn premiere_samples() {
+    use crate::buffer::Codec;
+    for codec in Codec::ALL {
+        let rec = capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
+        thread::sleep(Duration::from_millis(5750));
+        let clip = rec.clip().last(4);
+        drop(rec);
+        assert_eq!(clip.0.len(), 4);
+        let mut audio = Snapshot::new();
+        // Alternate soft, independently identifiable notes on the two stems.
+        for (index, hz) in [330., 660.].into_iter().enumerate() {
+            let samples: Vec<i16> = (0..144000)
+                .flat_map(|i| {
+                    let t = i as f64 / 48000.;
+                    let phase = (2. * t).fract();
+                    let sample = if i / 24000 % 2 == index {
+                        (2400.
+                            * (std::f64::consts::TAU * hz * t).sin()
+                            * (std::f64::consts::PI * phase).sin()) as i16
+                    } else {
+                        0
+                    };
+                    [sample, sample]
+                })
+                .collect();
+            audio.insert(
+                format!("Tone {hz} Hz"),
+                vec![Packet {
+                    at: clip.0[0].end - Duration::from_secs(1),
+                    samples: samples.into(),
+                }],
+            );
+        }
+        let path = format!(
+            "target/Rewind-09-{}-{}.mp4",
+            std::process::id(),
+            codec.label()
+        );
+        println!("{path}");
+        export(
+            clip.range(0, 3),
+            &path,
+            &audio,
+            true,
+            true,
+            Edit {
+                right: Some(clip.range(1, 4)),
+                fps: 30,
+                qp: 21,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = capture::probe()
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,codec_tag_string,width,height,duration,nb_frames",
+                "-of",
+                "csv=p=0",
+                &path,
+            ])
+            .output()
+            .unwrap();
+        let info = String::from_utf8_lossy(&out.stdout);
+        println!("{info}");
+        assert!(info.contains("3840,1080,3.000000,90"));
+        assert_eq!(info.matches("aac,mp4a,3.000000").count(), 3);
+        assert!(
+            capture::ff()
+                .args(["-xerror", "-i", &path, "-map", "0", "-f", "null", "-"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
