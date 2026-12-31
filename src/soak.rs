@@ -50,7 +50,12 @@ fn dual_monitor_soak() {
         writeln!(file,"{t},{s0},{s1},{b0},{b1},{p},{p0},{p1},{h},{h0},{h1},{},{:.0},{:.3},{:.3},{:.3},{:.3},{},{},{},{}",m.ram,m.vram.unwrap_or_default(),m.cpu.unwrap_or_default(),m.enc.unwrap_or_default(),l.fps,r.fps,l.drops,r.drops,l.duplicates,r.duplicates).unwrap();
         file.flush().unwrap();
         for (r, stats) in rec.iter().zip(samples) {
-            assert!(r.error.lock().unwrap().is_empty(), "Capture failed at {t}s");
+            let error = r.error.lock().unwrap();
+            assert!(
+                error.is_empty(),
+                "Capture failed at {t}s, PID {}. {error}",
+                r.pid()
+            );
             if !stats
                 .at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
@@ -137,4 +142,40 @@ fn cancel_preview_soak() {
     }
     drop(clip);
     assert!(marker.upgrade().is_none());
+}
+
+#[test]
+#[ignore = "Two simulated hours with an exactly repeating variable-rate video sequence"]
+fn fixed_workload_soak() {
+    use crate::buffer::{Ring, TS};
+    let mut rings = [Ring::default(), Ring::default()];
+    let mut packet = [0u8; TS];
+    packet[0] = 0x47;
+    packet[1] = 0x40;
+    let pid = std::process::id();
+    let mut plateau = None;
+    let mut history = Vec::new();
+    for sec in 0..=7200usize {
+        let stamp = Instant::now();
+        for (i, ring) in rings.iter_mut().enumerate() {
+            let count = 100 + ((sec % 300) * 97 + i * 37) % 1400;
+            for k in 0..count {
+                packet[2] = u8::from(k != 0);
+                ring.packet(&packet, stamp).unwrap();
+            }
+        }
+        if sec > 0 && sec % 300 == 0 {
+            let live = rings.iter().map(|r| r.stats().1).sum::<usize>();
+            assert_eq!(live, *plateau.get_or_insert(live));
+            history.push(usage(pid).0);
+        }
+    }
+    println!(
+        "payload={} bytes, 24 samples of private bytes: {history:?}",
+        plateau.unwrap()
+    );
+    let warm = &history[5..];
+    assert!(warm.iter().max().unwrap() - warm.iter().min().unwrap() < 16 * 1024 * 1024);
+    drop(rings);
+    println!("Private bytes after release={}", usage(pid).0);
 }
