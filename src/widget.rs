@@ -110,10 +110,13 @@ impl App {
             return None;
         }
         let n = self.len();
+        if self.end > n * 10 {
+            return None;
+        }
         let duration = (self.end - self.start) as f64 / 10.;
         let mut bytes = 0.;
         let mut files = 0;
-        for (i, c) in self.frozen.iter().enumerate() {
+        for (i, c) in self.clips().iter().enumerate() {
             if self.chosen < 2 && i != self.chosen {
                 continue;
             }
@@ -123,21 +126,18 @@ impl App {
                 let units = self.end.min((k + 1) * 10) - self.start.max(k * 10);
                 video += c.0[base + k].data.len() as f64 * units as f64 / 10.;
             }
-            let at = c.0[base + self.start / 10].end
-                - std::time::Duration::from_millis((1000 - self.start % 10 * 100) as u64);
-            let end = at + std::time::Duration::from_secs_f64(duration);
+            let spans = c.last(n).spans(self.start, self.end);
             let count = self
                 .pinned
                 .iter()
                 .filter(|(name, data)| {
                     !self.omit.contains(*name)
                         && data.iter().any(|p| {
-                            p.at < end
-                                && p.at
-                                    + std::time::Duration::from_secs_f64(
-                                        p.samples.len() as f64 / 96000.,
-                                    )
-                                    > at
+                            let end = p.at
+                                + std::time::Duration::from_secs_f64(
+                                    p.samples.len() as f64 / 96000.,
+                                );
+                            spans.iter().any(|(a, b)| p.at < *b && end > *a)
                         })
                 })
                 .count();

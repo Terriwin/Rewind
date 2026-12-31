@@ -9,6 +9,14 @@ pub struct Mode {
     pub hdr: Option<bool>,
 }
 impl Mode {
+    pub fn same_picture(self, other: Self) -> bool {
+        self.same_signal(Self {
+            hz: self.hz,
+            adapter: self.adapter,
+            output: self.output,
+            ..other
+        })
+    }
     pub fn same_signal(self, other: Self) -> bool {
         let size = |m: Self| (m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]);
         size(self) == size(other)

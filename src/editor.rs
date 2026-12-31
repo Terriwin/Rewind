@@ -57,7 +57,7 @@ impl App {
         };
         let stop = if play { self.end } else { pos + 1 };
         let slice = |i: usize| {
-            self.frozen[i]
+            self.clips()[i]
                 .last(total)
                 .range(pos / 10, stop.div_ceil(10))
         };
@@ -71,12 +71,11 @@ impl App {
             self.pinned
                 .iter()
                 .filter(|(name, _)| !self.omit.contains(*name))
-                .flat_map(|(_, frames)| frames.iter())
+                .flat_map(|(_, frames)| left.retime(frames))
                 .filter(|p| {
                     p.at < until
                         && p.at + Duration::from_secs_f64(p.samples.len() as f64 / 96000.) > from
                 })
-                .cloned()
                 .collect()
         } else {
             vec![]

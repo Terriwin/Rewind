@@ -116,13 +116,18 @@ fn run(
             "-i",
             &p.path,
             "-filter_complex",
-            &capture::panorama(320, 180, 30, 1),
+            &capture::panorama(320, 180, 30, 1, [req.left.clock(), right.clock()]),
             "-map",
             "[wide]",
         ]);
         pipe = Some((p, right));
     } else {
-        cmd.args(["-vf", &format!("fps=30,{}", capture::fit(640, 360))]);
+        let clock = if req.left.joined() {
+            req.left.clock() + ","
+        } else {
+            String::new()
+        };
+        cmd.args(["-vf", &format!("{clock}fps=30,{}", capture::fit(640, 360))]);
     }
     let frames = if req.play { req.ticks * 3 } else { 1 };
     let mut child = Decoder(
@@ -302,7 +307,7 @@ fn seek_audio_and_mix() {
     assert!(pcm.iter().all(|v| *v == 0));
 }
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     #[test]
     fn playback_and_seek() {
@@ -322,7 +327,7 @@ mod tests {
             check(clip);
         }
     }
-    fn check(clip: crate::buffer::Clip) {
+    pub fn check(clip: crate::buffer::Clip) {
         assert_eq!(clip.0.len(), 2);
         for dual in [false, true] {
             let player = Player::spawn(

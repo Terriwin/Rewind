@@ -219,6 +219,7 @@ impl Recorder {
             let mut r = ring.lock().unwrap();
             r.codec = codec;
             r.backend = route.backend;
+            r.fps = fps;
         }
         let shared = ring.clone();
         let error = Arc::new(Mutex::new(String::new()));
@@ -292,11 +293,20 @@ impl Drop for Recorder {
         }
     }
 }
-pub fn convert(clip: Clip, args: &[&str]) -> Result<Vec<u8>, String> {
+// Exports yield to the game. `input` holds decoder options for the piped clip.
+pub fn convert(clip: Clip, input: &[&str], args: &[&str]) -> Result<Vec<u8>, String> {
+    run(clip, input, args, true)
+}
+fn run(clip: Clip, input: &[&str], args: &[&str], background: bool) -> Result<Vec<u8>, String> {
     if clip.0.is_empty() {
         return Err("Empty buffer".into());
     }
-    let mut child = ff()
+    let mut command = ff();
+    if background {
+        command.creation_flags(0x08004000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
+    let mut child = command
+        .args(input)
         .args(["-f", clip.codec().format(), "-i", "pipe:0"])
         .args(args)
         .stdin(Stdio::piped())
@@ -304,8 +314,8 @@ pub fn convert(clip: Clip, args: &[&str]) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let input = child.stdin.take().unwrap();
-    let writer = thread::spawn(move || clip.write(input));
+    let stdin = child.stdin.take().unwrap();
+    let writer = thread::spawn(move || clip.write(stdin));
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let result = writer.join().unwrap();
     if !out.status.success() {
@@ -321,8 +331,17 @@ pub fn export(clip: Clip, path: &str) -> Result<(), String> {
     if clip.codec() == Codec::Hevc {
         args.extend(["-tag:v", "hvc1"]);
     }
+    let timing = stamps(&clip);
+    if let Some(filter) = &timing {
+        args.extend(["-bsf:v", filter]);
+    }
     args.extend(["-n", path]);
-    convert(clip, &args).map(|_| ())
+    convert(clip, &[], &args).map(|_| ())
+}
+// Rewrite timestamps of joined runs without decoding. Captured frames are never reordered.
+pub fn stamps(clip: &Clip) -> Option<String> {
+    clip.joined()
+        .then(|| format!("setts=ts=N/({}*TB_OUT)", clip.fps()))
 }
 // Desktop pixels are square. Use the same fit for thumbnails, playback and export.
 pub fn fit(width: u32, height: u32) -> String {
@@ -330,15 +349,17 @@ pub fn fit(width: u32, height: u32) -> String {
         "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
     )
 }
-pub fn panorama(width: u32, height: u32, fps: u32, right: usize) -> String {
+pub fn panorama(width: u32, height: u32, fps: u32, right: usize, clocks: [String; 2]) -> String {
     let tile = fit(width, height);
+    let [a, b] = clocks;
     format!(
-        "[0:v]setpts=PTS-STARTPTS,fps={fps},{tile}[l];[{right}:v]setpts=PTS-STARTPTS,fps={fps},{tile}[r];[l][r]hstack=inputs=2:shortest=1[wide]"
+        "[0:v]{a},fps={fps},{tile}[l];[{right}:v]{b},fps={fps},{tile}[r];[l][r]hstack=inputs=2:shortest=1[wide]"
     )
 }
 pub fn preview(clip: Clip) -> Result<Vec<u8>, String> {
-    convert(
+    run(
         clip,
+        &[],
         &[
             "-frames:v",
             "1",
@@ -350,6 +371,7 @@ pub fn preview(clip: Clip) -> Result<Vec<u8>, String> {
             "rawvideo",
             "pipe:1",
         ],
+        false,
     )
 }
 #[cfg(test)]
@@ -600,7 +622,7 @@ fn mixed_aspect_and_fps() {
             "-i",
             "color=blue:s=420x180:r=60:d=1",
             "-filter_complex",
-            &panorama(320, 180, 60, 1),
+            &panorama(320, 180, 60, 1, [(); 2].map(|_| Clip::default().clock())),
             "-map",
             "[wide]",
             "-pix_fmt",

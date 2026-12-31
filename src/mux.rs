@@ -157,7 +157,7 @@ pub fn place(out: &mut [i16], p: &Packet, from: Instant) {
         p.samples.mix(output, src);
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Edit {
     pub right: Option<Clip>,
     // Tenths of a second trimmed from the outer keyframe-aligned edges.
@@ -180,9 +180,35 @@ pub(crate) fn encode(
     clip: Clip,
     path: Option<&str>,
     tracks: &Snapshot,
+    mix: bool,
+    stems: bool,
+    edit: Edit,
+) -> Result<Vec<u8>, String> {
+    let nvidia = |c: &Clip| c.backend() == crate::encoder::Backend::Nvenc;
+    let reencodes = edit.right.is_some() || edit.leading + edit.trailing > 0;
+    if reencodes && nvidia(&clip) && edit.right.as_ref().is_none_or(nvidia) {
+        match attempt(clip.clone(), path, tracks, mix, stems, edit.clone(), true) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("CPU export fallback: {_error}");
+                crate::journal::write("GPU decode unavailable for export, using CPU");
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+    attempt(clip, path, tracks, mix, stems, edit, false)
+}
+fn attempt(
+    clip: Clip,
+    path: Option<&str>,
+    tracks: &Snapshot,
     mut mix: bool,
     mut stems: bool,
     edit: Edit,
+    gpu: bool,
 ) -> Result<Vec<u8>, String> {
     let secs = clip.0.len();
     let start = clip.0.first().ok_or("Empty clip")?.end - Duration::from_secs(1);
@@ -190,13 +216,13 @@ pub(crate) fn encode(
     let selected: Vec<_> = tracks
         .iter()
         .filter_map(|(name, data)| {
-            let frames: Vec<_> = data
-                .iter()
+            let frames: Vec<_> = clip
+                .retime(data)
+                .into_iter()
                 .filter(|p| {
                     p.at < end
                         && p.at + Duration::from_secs_f64(p.samples.len() as f64 / 96000.) > start
                 })
-                .cloned()
                 .collect();
             (!frames.is_empty()).then_some((name, frames))
         })
@@ -245,12 +271,15 @@ pub(crate) fn encode(
     }
     let count = pipes.len();
     let mut video = None;
+    let mut input: &[&str] = if gpu { &["-hwaccel", "cuda"] } else { &[] };
     if let Some(right) = edit.right {
         let pipe = Pipe::open().map_err(|e| e.to_string())?;
+        args.extend(input.iter().map(|s| s.to_string()));
         args.extend(["-f", right.codec().format(), "-i", &pipe.path].map(String::from));
+        let clocks = [clip.clock(), right.clock()];
         video = Some((pipe, right));
         let fps = edit.fps;
-        let filter = capture::panorama(1920, 1080, fps, count + 1);
+        let filter = capture::panorama(1920, 1080, fps, count + 1, clocks);
         args.extend([
             "-filter_complex".into(),
             filter,
@@ -261,7 +290,17 @@ pub(crate) fn encode(
         args.extend(["-map".into(), "0:v:0".into()]);
     }
     if wide || precise {
-        args.extend(clip.backend().args(clip.codec(), edit.qp, None, false));
+        let mut options = clip.backend().args(clip.codec(), edit.qp, None, false);
+        if gpu && !wide {
+            // Decoded frames stay in video memory, which only accepts its own format.
+            input = &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"];
+            let at = options.iter().position(|a| a == "-pix_fmt").unwrap();
+            options.drain(at..at + 2);
+        }
+        args.extend(options);
+        if !wide && clip.joined() {
+            args.extend(["-vf".into(), clip.clock()]);
+        }
         if precise {
             args.extend([
                 "-ss".into(),
@@ -275,6 +314,9 @@ pub(crate) fn encode(
         }
     } else {
         args.extend(["-c:v".into(), "copy".into()]);
+        if let Some(filter) = capture::stamps(&clip) {
+            args.extend(["-bsf:v".into(), filter]);
+        }
     }
     if clip.codec() == crate::buffer::Codec::Hevc {
         args.extend(["-tag:v".into(), "hvc1".into()]);
@@ -341,7 +383,11 @@ pub(crate) fn encode(
         let token = stop.clone();
         writers.push(thread::spawn(move || pipe.video(token, right)));
     }
-    let result = capture::convert(clip, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    let result = capture::convert(
+        clip,
+        input,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     stop.store(true, Ordering::Release);
     let mut audio_result = Ok(());
     for w in writers {
@@ -785,4 +831,136 @@ fn premiere_samples() {
                 .success()
         );
     }
+}
+
+#[cfg(test)]
+fn interrupted(codec: crate::buffer::Codec) {
+    use std::process::Command;
+    let start = || capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
+    let first = start();
+    thread::sleep(Duration::from_millis(4300));
+    let ring = first.ring.clone();
+    drop(first);
+    thread::sleep(Duration::from_millis(1500));
+    let second = start();
+    assert!(second.ring.lock().unwrap().resume(&ring.lock().unwrap()));
+    thread::sleep(Duration::from_millis(4300));
+    let all = second.clip();
+    drop(second);
+    let cut = all.0.iter().position(|s| s.run == 1).unwrap();
+    assert!(cut >= 2 && all.0.len() >= cut + 2, "{codec:?}");
+    let clip = all.range(cut - 2, cut + 2);
+    assert!(clip.joined());
+    // A tone recorded only after the interruption must start with that video.
+    let after = clip.0[2].end - Duration::from_secs(1);
+    let tone: Vec<_> = (0..200)
+        .map(|n| Packet {
+            at: after + Duration::from_millis(n * 10),
+            samples: (0..960)
+                .map(|i| if i / 48 % 2 == 0 { 6000 } else { -6000 })
+                .collect::<Vec<i16>>()
+                .into(),
+        })
+        .collect();
+    let tracks = Snapshot::from([("Voice".to_string(), tone)]);
+    let path = format!("target/joined-{}-{}.mp4", std::process::id(), codec.label());
+    for (wide, trim, sound) in [
+        (false, 0, false),
+        (false, 0, true),
+        (false, 2, true),
+        (true, 2, true),
+    ] {
+        export(
+            clip.clone(),
+            &path,
+            &tracks,
+            sound,
+            false,
+            Edit {
+                right: wide.then(|| clip.clone()),
+                leading: trim,
+                trailing: trim,
+                fps: 30,
+                qp: 21,
+            },
+        )
+        .unwrap();
+        let read = |mut c: Command, args: &[&str]| {
+            let out = c.args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let info = read(
+            capture::probe(),
+            &[
+                "-v",
+                "error",
+                "-select_streams",
+                "v",
+                "-show_entries",
+                "stream=width,height,nb_frames:packet=pts_time",
+                "-of",
+                "csv=p=0",
+                &path,
+            ],
+        );
+        let info = String::from_utf8_lossy(&info);
+        let mut times: Vec<f64> = info
+            .lines()
+            .filter_map(|l| l.trim_matches(',').parse().ok())
+            .collect();
+        times.sort_by(f64::total_cmp);
+        assert_eq!(
+            times.len(),
+            120 - trim * 6,
+            "{codec:?} wide={wide} trim={trim}"
+        );
+        assert!(
+            times
+                .windows(2)
+                .all(|t| (t[1] - t[0] - 1. / 30.).abs() < 0.002)
+        );
+        assert!(
+            info.contains(if wide { "3840,1080," } else { "480,270," }),
+            "{info}"
+        );
+        read(capture::ff(), &["-xerror", "-i", &path, "-f", "null", "-"]);
+        if sound {
+            let pcm = read(
+                capture::ff(),
+                &[
+                    "-i", &path, "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
+                ],
+            );
+            let onset = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .position(|b| i16::from_le_bytes(*b).unsigned_abs() > 2500)
+                .unwrap() as f64
+                / 48000.;
+            let expected = 2. - trim as f64 / 10.;
+            println!("{codec:?} wide={wide} trim={trim} onset={onset:.3}");
+            assert!((onset - expected).abs() < 0.04, "{onset} {expected}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    crate::player::tests::check(clip.range(1, 3));
+}
+#[test]
+fn interrupted_h264() {
+    interrupted(crate::buffer::Codec::H264);
+}
+#[test]
+#[ignore = "Uses NVENC to join HEVC and AV1 history after a restarted encoder"]
+fn interrupted_nvenc() {
+    thread::scope(|s| {
+        for codec in [crate::buffer::Codec::Hevc, crate::buffer::Codec::Av1] {
+            s.spawn(move || interrupted(codec));
+        }
+    });
 }

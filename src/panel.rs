@@ -223,7 +223,7 @@ impl App {
                         }
                         if ui
                             .add_enabled(
-                                self.frozen.iter().all(|c| !c.0.is_empty()),
+                                self.paired.iter().all(|c| !c.0.is_empty()),
                                 Button::new(crate::language::tr("Оба файла", "Two files"))
                                     .selected(self.chosen == 2),
                             )
@@ -233,7 +233,7 @@ impl App {
                         }
                         if ui
                             .add_enabled(
-                                self.frozen.iter().all(|c| !c.0.is_empty()),
+                                self.paired.iter().all(|c| !c.0.is_empty()),
                                 Button::new("32:9").selected(self.chosen == 3),
                             )
                             .clicked()
@@ -371,6 +371,25 @@ impl App {
                             .on_hover_text(msg);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.chosen < 2 && !self.mixing {
+                            let (at, count) = self.piece(self.chosen);
+                            if count > 1
+                                && ui
+                                    .button(tr_format!(
+                                        "Часть {} из {}",
+                                        "Part {} of {}",
+                                        at + 1,
+                                        count
+                                    ))
+                                    .on_hover_text(crate::language::tr(
+                                        "Разрешение экрана менялось. Нажми, чтобы открыть другую часть истории.",
+                                        "The screen resolution changed. Click to open another part of the history.",
+                                    ))
+                                    .clicked()
+                            {
+                                self.next_piece(self.chosen);
+                            }
+                        }
                         if ui.button(crate::language::tr("Папка", "Folder")).clicked() {
                             let _ = std::fs::create_dir_all(self.cfg.options.folder());
                             let _ = std::process::Command::new("explorer.exe")

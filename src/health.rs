@@ -1,6 +1,9 @@
 //! Independent retry state for the two capture processes.
-use crate::{capture::Recorder, display::Mode};
-use std::time::{Duration, Instant};
+use crate::{buffer::Ring, capture::Recorder, display::Mode};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 const STALL: Duration = Duration::from_secs(8);
 #[derive(Default)]
@@ -13,6 +16,9 @@ pub struct Watch {
     pub disconnected: bool,
     reason: Option<Failure>,
     route_index: usize,
+    kept: Option<(Mode, Arc<Mutex<Ring>>)>,
+    // Earlier streams that cannot be joined, such as before a resolution change.
+    older: Vec<Arc<Mutex<Ring>>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
@@ -99,6 +105,18 @@ impl Watch {
             hint.into()
         }
     }
+    /// History outlives its encoder until capture resumes or the seconds expire.
+    pub fn history(&self) -> Option<&Arc<Mutex<Ring>>> {
+        self.kept.as_ref().map(|(_, ring)| ring)
+    }
+    pub fn older(&self) -> &[Arc<Mutex<Ring>>] {
+        &self.older
+    }
+    fn stop(&mut self, rec: &mut Option<Recorder>, mode: Option<Mode>) {
+        if let (Some(r), Some(mode)) = (rec.take(), mode) {
+            self.kept = Some((mode, r.ring.clone()));
+        }
+    }
     fn failed(&mut self, now: Instant) {
         self.retry = Some(now + Duration::from_secs((1u64 << self.failures.min(5)).min(30)));
         self.failures = self.failures.saturating_add(1);
@@ -127,7 +145,7 @@ impl Watch {
             self.retry = None;
             self.failures = 0;
             if previous.is_some() {
-                *rec = None;
+                self.stop(rec, previous);
                 self.recovering = true;
                 event = Some(if mode.is_none() {
                     "display disconnected"
@@ -153,7 +171,7 @@ impl Watch {
                 if last.is_none() {
                     self.route_index = self.route_index.wrapping_add(1);
                 }
-                *rec = None;
+                self.stop(rec, self.mode);
                 self.failed(now);
                 return Some(if broken {
                     "encoder exited"
@@ -174,6 +192,13 @@ impl Watch {
         } else if self.retry.is_none_or(|t| now >= t) {
             match launch() {
                 Ok(r) => {
+                    // A different picture size cannot continue the same video stream.
+                    if let Some((old, ring)) = self.kept.take()
+                        && !(self.mode.is_some_and(|m| m.same_picture(old))
+                            && r.ring.lock().unwrap().resume(&ring.lock().unwrap()))
+                    {
+                        self.older.push(ring);
+                    }
                     *rec = Some(r);
                     self.started = Some(now);
                     self.retry = None;
@@ -249,7 +274,7 @@ impl crate::App {
         let ticks = sleep_ticks();
         let wake = resumed(self.sleep_ticks, ticks);
         self.sleep_ticks = ticks;
-        if self.cfg.paused || self.smoke.is_some() {
+        if self.cfg.paused || self.smoke.is_some() || self.exit != crate::Exit::No {
             return;
         }
 
@@ -307,18 +332,27 @@ impl crate::App {
             }
         }
         let mut audio = self.engine.as_ref().map(|e| e.state.lock().unwrap());
-        let [mut a, mut b] = self
-            .rec
-            .each_ref()
-            .map(|r| r.as_ref().map(|v| v.ring.lock().unwrap()));
+        for w in &mut self.watches {
+            w.older.retain(|r| r.lock().unwrap().oldest_end().is_some());
+        }
+        let rings: Vec<_> = (0..2)
+            .flat_map(|i| self.watches[i].older.iter().cloned().chain(self.ring(i)))
+            .collect();
+        let mut guards: Vec<_> = rings.iter().map(|r| r.lock().unwrap()).collect();
         let seconds = self.cfg.options.seconds;
         if let Some(state) = audio.as_mut() {
             state.seconds = Some(seconds);
         }
-        for ring in [&mut a, &mut b].into_iter().flatten() {
+        for ring in &mut guards {
             ring.set_seconds(seconds);
+            // An interruption must not stretch history beyond the chosen duration.
+            ring.evict_through(Instant::now() - Duration::from_secs(seconds as u64 + 2));
         }
-        crate::budget::trim([a, b], audio, self.cfg.memory_mib * 1024 * 1024);
+        crate::budget::trim(
+            guards.into_iter().map(Some),
+            audio,
+            self.cfg.memory_mib * 1024 * 1024,
+        );
     }
 }
 #[cfg(test)]
@@ -412,6 +446,12 @@ mod tests {
         }
         let fresh = rec.as_ref().unwrap();
         assert_ne!(fresh.pid(), old);
+        let joined = fresh.clip();
+        assert!(joined.joined() && joined.0.len() > snapshot.0.len());
+        assert!(std::sync::Arc::ptr_eq(
+            &joined.0[0].data,
+            &snapshot.0[0].data
+        ));
         assert!(!fresh.clip().0.is_empty() && !w.recovering);
         let other_after = other.clip().0.len();
         println!(
@@ -431,10 +471,18 @@ mod tests {
             w.tick(&mut rec, m, later, launch),
             Some("no completed video segments")
         );
-        assert!(rec.is_none());
+        assert!(rec.is_none() && w.history().is_some());
         w.tick(&mut rec, Some(mode(144)), later, launch);
-        assert!(rec.is_some());
+        assert!(!rec.as_ref().unwrap().clip().0.is_empty() && w.history().is_none());
         w.tick(&mut rec, None, later, launch);
-        assert!(rec.is_none());
+        assert!(rec.is_none() && w.history().is_some());
+        // Another picture size cannot continue the same stream.
+        let mut small = mode(60);
+        small.rect = [0, 0, 1280, 720];
+        w.tick(&mut rec, Some(small), later, launch);
+        assert!(rec.unwrap().clip().0.is_empty() && w.history().is_none());
+        // It stays available as an earlier part.
+        assert_eq!(w.older().len(), 1);
+        assert!(w.older()[0].lock().unwrap().snapshot().0.len() > snapshot.0.len());
     }
 }

@@ -14,6 +14,13 @@ impl App {
     pub fn mixer(&mut self, ui: &mut Ui) {
         let length = self.len();
         let old = self.cfg.sound.clone();
+        let bounds = self
+            .clips()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.chosen >= 2 || *i == self.chosen)
+            .flat_map(|(_, c)| c.last(length).spans(self.start, self.end))
+            .collect::<Vec<_>>();
         let sound = &mut self.cfg.sound;
         let (active, levels, errors) = if let Some(engine) = &self.engine {
             let s = engine.state.lock().unwrap();
@@ -70,21 +77,6 @@ impl App {
                 egui::Label::new(crate::language::tr("В этот клип", "This clip")),
             );
         });
-        let bounds = self
-            .frozen
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.chosen >= 2 || *i == self.chosen)
-            .filter_map(|(_, c)| {
-                let base = c.0.len().checked_sub(length)?;
-                let start = c.0.get(base + self.start / 10)?.end
-                    - std::time::Duration::from_millis(1000 - 100 * (self.start % 10) as u64);
-                Some((
-                    start,
-                    start + std::time::Duration::from_millis((self.end - self.start) as u64 * 100),
-                ))
-            })
-            .collect::<Vec<_>>();
         egui::ScrollArea::vertical()
             .id_salt("mixer")
             .max_height(190.)

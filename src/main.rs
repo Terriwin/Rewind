@@ -183,47 +183,114 @@ enum Event {
     PreferencesClosed(u32),
     Thumb(u64, usize, Vec<u8>),
 }
-// Single-display quick saves must not wait for, trim to, or pin the other ring.
-fn capture_snapshot(which: usize, mut get: impl FnMut(usize) -> Clip) -> [Clip; 2] {
-    if which < 2 {
-        let mut clips = [Clip::default(), Clip::default()];
-        clips[which] = get(which);
-        return clips;
-    }
-    let mut clips = [get(0), get(1)];
-    if let Some(cut) = clips.iter().filter_map(|c| c.0.last().map(|s| s.end)).min() {
-        for c in &mut clips {
-            c.align(cut)
+const MAX_QUEUE: usize = 4;
+/// What one quick save writes. `wide` joins exactly two equal clips.
+fn quick_parts(which: usize, mut pieces: [Vec<Clip>; 2]) -> (Vec<(usize, Clip)>, bool) {
+    // Seconds around a brief mode switch are noise unless nothing else exists.
+    for list in &mut pieces {
+        if list.iter().any(|c| c.0.len() >= 3) {
+            list.retain(|c| c.0.len() >= 3);
+        } else {
+            list.retain(|c| !c.0.is_empty());
         }
     }
-    clips
+    if which < 2 {
+        let list = std::mem::take(&mut pieces[which]);
+        return (list.into_iter().map(|c| (which, c)).collect(), false);
+    }
+    if let [[a], [b]] = pieces.each_ref().map(Vec::as_slice) {
+        let longest = a.0.len().max(b.0.len());
+        let recent = |c: &Clip| c.0.last().unwrap().end;
+        let (x, y) = (recent(a), recent(b));
+        let pair = buffer::pair([a.clone(), b.clone()]);
+        let common = pair[0].0.len().min(pair[1].0.len());
+        // Join only what both displays have. If that would drop a noticeable
+        // part of either history, keep every display in full instead.
+        if common > 0 && common + 10 >= longest && x.max(y) - x.min(y) <= Duration::from_secs(4) {
+            let [a, b] = pair;
+            return (vec![(0, a.last(common)), (1, b.last(common))], which == 3);
+        }
+    }
+    let parts = pieces
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, list)| list.into_iter().map(move |c| (i, c)))
+        .collect();
+    (parts, false)
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Exit {
+    No,
+    AfterSaving,
+    Now,
+}
+struct Job {
+    parts: Vec<(usize, Clip)>,
+    wide: bool,
+    tracks: audio::Snapshot,
+    leading: usize,
+    trailing: usize,
+    order: [usize; 2],
+    mix: bool,
+    stems: bool,
+    qp: u32,
+    fps: [u32; 2],
+    options: options::Options,
+    stamp: options::Stamp,
+    note: Option<String>,
 }
 #[test]
-fn independent_quick_save() {
+fn quick_save_keeps_everything() {
     let now = Instant::now();
-    let get = |i: usize| {
+    let clip = |from: u64, to: u64| {
         Clip(
-            (1..=if i == 0 { 5 } else { 2 })
+            (from + 1..=to)
                 .map(|sec| buffer::Segment {
                     codec: Default::default(),
                     backend: Default::default(),
+                    fps: 60,
+                    run: 0,
                     data: std::sync::Arc::from([1u8]),
                     end: now + Duration::from_secs(sec),
                 })
                 .collect(),
         )
     };
-    for screen in 0..2 {
-        let one = capture_snapshot(screen, |i| {
-            assert_eq!(i, screen);
-            get(i)
-        });
-        assert_eq!(one[screen].0.len(), get(screen).0.len());
-        assert!(one[1 - screen].0.is_empty());
+    let plan = |which, a: Vec<Clip>, b: Vec<Clip>| {
+        let (parts, wide) = quick_parts(which, [a, b]);
+        let sizes: Vec<_> = parts.into_iter().map(|(i, c)| (i, c.0.len())).collect();
+        (sizes, wide)
+    };
+    // One display never waits for, or gets cut to, the other.
+    let full = || vec![clip(0, 300)];
+    assert_eq!(
+        plan(0, full(), vec![clip(298, 300)]),
+        (vec![(0, 300)], false)
+    );
+    assert_eq!(plan(1, full(), vec![]), (vec![], false));
+    for which in [2, 3] {
+        let wide = which == 3;
+        assert_eq!(
+            plan(which, full(), vec![clip(1, 301)]),
+            (vec![(0, 299), (1, 299)], wide)
+        );
+        // Just reconnected, disconnected, and unplugged a minute ago.
+        for (b, expected) in [
+            (vec![clip(295, 300)], vec![(0, 300), (1, 5)]),
+            (vec![], vec![(0, 300)]),
+            (vec![clip(0, 240)], vec![(0, 300), (1, 240)]),
+        ] {
+            assert_eq!(plan(which, full(), b), (expected, false));
+        }
+        // A resolution change on the first display.
+        assert_eq!(
+            plan(which, vec![clip(0, 280), clip(282, 300)], full()),
+            (vec![(0, 280), (0, 18), (1, 300)], false)
+        );
     }
-    for choice in [2, 3] {
-        assert_eq!(capture_snapshot(choice, get).map(|c| c.0.len()), [2, 2]);
-    }
+    let game = || vec![clip(0, 280), clip(281, 282), clip(283, 300)];
+    assert_eq!(plan(0, game(), vec![]).0, [(0, 280), (0, 17)]);
+    assert_eq!(plan(0, vec![clip(0, 1)], vec![]).0, [(0, 1)]);
 }
 struct App {
     watches: [health::Watch; 2],
@@ -252,6 +319,11 @@ struct App {
     preferences: Option<bridge::Bridge>,
     rec: [Option<Recorder>; 2],
     frozen: [Clip; 2],
+    // The same moments on both displays, for two-screen selections only.
+    paired: [Clip; 2],
+    pieces: [Vec<Clip>; 2],
+    exit: Exit,
+    failed: bool,
     chosen: usize,
     start: usize,
     end: usize,
@@ -262,6 +334,7 @@ struct App {
     generation: u64,
     seek: Option<Instant>,
     busy: bool,
+    queue: std::collections::VecDeque<Job>,
     hwnd: isize,
     overlay_capture: OverlayCapture,
     follow: bool,
@@ -447,6 +520,10 @@ impl App {
             cfg,
             rec: Default::default(),
             frozen: Default::default(),
+            paired: Default::default(),
+            pieces: Default::default(),
+            exit: Exit::No,
+            failed: false,
             chosen: 0,
             start: 0,
             end: 0,
@@ -461,6 +538,7 @@ impl App {
             generation: 0,
             seek: None,
             busy: false,
+            queue: Default::default(),
             follow: true,
             tail: false,
             smoke,
@@ -510,6 +588,8 @@ impl App {
     fn clear(&mut self) {
         self.editor = Default::default();
         self.frozen = Default::default();
+        self.paired = Default::default();
+        self.pieces = Default::default();
         self.pinned.clear();
         self.omit.clear();
         self.available = 0;
@@ -577,9 +657,13 @@ impl App {
     fn pause(&mut self) {
         self.cfg.paused = !self.cfg.paused;
         self.status = if self.cfg.paused {
-            crate::language::tr("История очищена", "History cleared").into()
+            crate::language::tr(
+                "Запись на паузе. История очищена",
+                "Recording paused. History cleared",
+            )
+            .into()
         } else {
-            "".into()
+            crate::language::tr("Запись продолжается", "Recording resumed").into()
         };
         self.restart();
         if self.smoke.is_none()
@@ -587,21 +671,91 @@ impl App {
         {
             self.status = e.to_string()
         }
+        if !self.visible && self.smoke.is_none() {
+            notify::show(
+                self.hwnd,
+                "Rewind",
+                &self.status,
+                false,
+                self.cfg.options.notify,
+            );
+        }
     }
-    fn snapshot(&self, which: usize) -> [Clip; 2] {
-        capture_snapshot(which, |i| {
-            self.rec[i]
-                .as_ref()
-                .filter(|r| r.error.lock().unwrap().is_empty())
-                .map(Recorder::clip)
-                .unwrap_or_default()
-        })
+    /// Clips already requested are written before the process ends. Asking
+    /// again closes at once.
+    fn quit(&mut self, ctx: &egui::Context) {
+        if !self.busy || self.exit != Exit::No {
+            self.exit = Exit::Now;
+            ctx.send_viewport_cmd(V::Close);
+            return;
+        }
+        self.exit = Exit::AfterSaving;
+        self.failed = false;
+        if self.visible {
+            self.toggle(ctx);
+        }
+        // Stop recording now. The queued clips hold their own data.
+        self.monitoring
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.rec = Default::default();
+        self.watches = Default::default();
+        self.engine = None;
+        let _ = self._tray.set_tooltip(Some(crate::language::tr(
+            "Rewind • сохраняет клипы перед выходом",
+            "Rewind • saving clips before exit",
+        )));
+        notify::show(
+            self.hwnd,
+            "Rewind",
+            crate::language::tr(
+                "Закроюсь, когда сохраню клипы. Нажми «Выйти» ещё раз, чтобы закрыть сразу.",
+                "Closing after your clips are saved. Choose Exit again to close now.",
+            ),
+            false,
+            self.cfg.options.notify,
+        );
+    }
+    /// The live buffer, or the one left by an interrupted encoder.
+    fn ring(&self, i: usize) -> Option<std::sync::Arc<std::sync::Mutex<buffer::Ring>>> {
+        self.rec[i]
+            .as_ref()
+            .map(|r| r.ring.clone())
+            .or_else(|| self.watches[i].history().cloned())
+    }
+    fn clip(&self, i: usize) -> Clip {
+        self.ring(i)
+            .map(|r| r.lock().unwrap().snapshot())
+            .unwrap_or_default()
+    }
+    /// Separate streams of one display, oldest first. Usually just one.
+    fn pieces(&self, i: usize) -> Vec<Clip> {
+        self.watches[i]
+            .older()
+            .iter()
+            .map(|r| r.lock().unwrap().snapshot())
+            .chain([self.clip(i)])
+            .filter(|c| !c.0.is_empty())
+            .collect()
+    }
+    fn clips(&self) -> &[Clip; 2] {
+        if self.chosen >= 2 {
+            &self.paired
+        } else {
+            &self.frozen
+        }
     }
     fn freeze(&mut self) {
         self.clear();
         self.tail = false;
         self.layout = display::layout(self.live_layout.modes);
-        self.frozen = self.snapshot(2);
+        self.pieces = [self.pieces(0), self.pieces(1)];
+        // Opening the overlay can itself switch the resolution of a game, so
+        // start with the longest part instead of the newest one.
+        self.frozen = std::array::from_fn(|i| {
+            let best = self.pieces[i].iter().max_by_key(|c| c.0.len());
+            best.cloned().unwrap_or_default()
+        });
+        self.paired = buffer::pair(self.frozen.clone());
         self.pinned = self.live_audio();
         self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
         let p = self.layout.primary;
@@ -613,11 +767,32 @@ impl App {
         self.end = self.frozen[self.chosen].0.len() * 10;
         self.seek = Some(Instant::now());
     }
+    /// Position of the shown part and the number of parts for one display.
+    fn piece(&self, i: usize) -> (usize, usize) {
+        let list = &self.pieces[i];
+        let last = |c: &Clip| c.0.last().map(|s| s.end);
+        let at = list.iter().position(|c| last(c) == last(&self.frozen[i]));
+        (at.unwrap_or(0), list.len())
+    }
+    fn next_piece(&mut self, i: usize) {
+        let (at, count) = self.piece(i);
+        if count < 2 {
+            return;
+        }
+        self.frozen[i] = self.pieces[i][(at + 1) % count].clone();
+        self.paired = buffer::pair(self.frozen.clone());
+        self.editor = Default::default();
+        self.follow = false;
+        self.tail = false;
+        self.start = 0;
+        self.end = self.len() * 10;
+        self.seek = Some(Instant::now());
+    }
     fn preview(&mut self, ctx: &egui::Context) {
         self.seek = None;
         self.generation += 1;
         for i in 0..2 {
-            let clip = &self.frozen[i];
+            let clip = &self.clips()[i];
             let n = clip.0.len();
             if n == 0 {
                 continue;
@@ -640,26 +815,50 @@ impl App {
     }
     fn len(&self) -> usize {
         if self.chosen >= 2 {
-            self.frozen.iter().map(|c| c.0.len()).min().unwrap()
+            self.paired.iter().map(|c| c.0.len()).min().unwrap()
         } else {
             self.frozen[self.chosen].0.len()
         }
     }
     fn save(&mut self, ctx: &egui::Context, quick: bool) {
-        if self.busy || self.smoke.is_some() {
+        if self.smoke.is_some() {
             return;
         }
-        let (clips, which) = if quick {
-            (self.snapshot(self.cfg.quick), self.cfg.quick)
+        if self.busy && self.queue.len() >= MAX_QUEUE {
+            self.status = crate::language::tr(
+                "Откат не сохранён. Очередь сохранения заполнена",
+                "Replay not saved. The save queue is full",
+            )
+            .into();
+            if !self.visible {
+                notify::show(
+                    self.hwnd,
+                    "Rewind",
+                    &self.status,
+                    false,
+                    self.cfg.options.notify,
+                );
+            }
+            return;
+        }
+        let (parts, wide) = if quick {
+            quick_parts(self.cfg.quick, [self.pieces(0), self.pieces(1)])
         } else {
-            (self.frozen.clone(), self.chosen)
+            let n = self.len();
+            if self.start >= self.end || self.end > n * 10 {
+                return;
+            }
+            let range = self.start / 10..self.end.div_ceil(10);
+            let parts = self
+                .clips()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.chosen >= 2 || *i == self.chosen)
+                .map(|(i, c)| (i, c.last(n).range(range.start, range.end)))
+                .collect();
+            (parts, self.chosen == 3)
         };
-        let n = if which >= 2 {
-            clips.iter().map(|c| c.0.len()).min().unwrap()
-        } else {
-            clips[which].0.len()
-        };
-        if n == 0 {
+        if parts.is_empty() {
             self.status = if self.cfg.paused {
                 crate::language::tr(
                     "Откат не сохранён. Запись на паузе",
@@ -683,20 +882,33 @@ impl App {
             }
             return;
         }
-        let (start, end) = if quick {
-            (0, n * 10)
+        let (leading, trailing) = if quick {
+            (0, 0)
         } else {
-            (self.start, self.end)
+            (self.start % 10, (10 - self.end % 10) % 10)
         };
-        if start >= end || end > n * 10 {
-            return;
-        }
-        let mut selected: Vec<_> = clips
+        let note = if !quick || self.cfg.quick < 2 {
+            None
+        } else if let Some(only) = [0, 1]
             .into_iter()
-            .enumerate()
-            .filter(|(i, _)| which >= 2 || *i == which)
-            .map(|(i, c)| (i, c.last(n).range(start / 10, end.div_ceil(10))))
-            .collect();
+            .find(|i| parts.iter().all(|(s, _)| s == i))
+        {
+            Some(tr_format!(
+                "Сохранён только экран {}",
+                "Saved screen {} only",
+                only + 1
+            ))
+        } else if self.cfg.quick == 3 && !wide {
+            Some(
+                crate::language::tr(
+                    "Экраны сохранены отдельными файлами",
+                    "Screens saved as separate files",
+                )
+                .into(),
+            )
+        } else {
+            None
+        };
         let mut tracks = if quick {
             self.live_audio()
         } else {
@@ -714,36 +926,90 @@ impl App {
         };
         let qp = self.cfg.qp;
         let options = self.cfg.options.clone();
-        let stamp = options::Stamp::now();
-        let fps = self.cfg.fps;
+        let job = Job {
+            parts,
+            wide,
+            tracks,
+            leading,
+            trailing,
+            order,
+            mix,
+            stems,
+            qp,
+            fps: self.cfg.fps,
+            options,
+            stamp: options::Stamp::now(),
+            note,
+        };
+        if self.busy {
+            // The replay is already pinned here. It only waits for the encoder.
+            self.queue.push_back(job);
+            self.status = self.saving();
+            return;
+        }
+        self.export(ctx, job);
+    }
+    fn saving(&self) -> String {
+        if self.queue.is_empty() {
+            crate::language::tr("Сохранение…", "Saving…").into()
+        } else {
+            tr_format!(
+                "Сохранение… В очереди {}",
+                "Saving… {} queued",
+                self.queue.len()
+            )
+        }
+    }
+    fn export(&mut self, ctx: &egui::Context, job: Job) {
+        let Job {
+            mut parts,
+            wide,
+            tracks,
+            leading,
+            trailing,
+            order,
+            mix,
+            stems,
+            qp,
+            fps,
+            options,
+            stamp,
+            note,
+        } = job;
         self.busy = true;
-        self.status = crate::language::tr("Сохранение…", "Saving…").into();
+        self.status = self.saving();
+        let longest = parts.iter().map(|(_, c)| c.0.len()).max().unwrap_or(0);
+        let length = editor::stamp(longest * 10 - leading - trailing);
         let (t, c) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let id = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis();
-            let run = || -> Result<(), String> {
-                let video: u64 = selected
+            let mut run = || -> Result<(), String> {
+                let video: u64 = parts
                     .iter()
                     .flat_map(|(_, clip)| &clip.0)
                     .map(|s| s.data.len() as u64)
                     .sum();
-                let outputs = if which == 2 { 2 } else { 1 };
                 let lanes = if tracks.is_empty() {
                     0
                 } else {
                     usize::from(mix) + usize::from(stems) * tracks.len()
                 };
-                let audio = (end - start).div_ceil(10) as u64 * 24_000 * lanes as u64 * outputs;
+                let seconds = if wide {
+                    parts[0].1.0.len()
+                } else {
+                    parts.iter().map(|(_, c)| c.0.len()).sum()
+                };
+                let audio = seconds as u64 * 24_000 * lanes as u64;
                 let mut batch = publication::Batch::new(&options.folder(), id, video + audio)?;
-                if which == 3 {
-                    if selected[0].0 != order[0] {
-                        selected.swap(0, 1);
+                if wide {
+                    if parts[0].0 != order[0] {
+                        parts.swap(0, 1);
                     }
-                    let right = selected.pop().unwrap().1;
-                    let left = selected.pop().unwrap().1;
+                    let right = parts.pop().unwrap().1;
+                    let left = parts.pop().unwrap().1;
                     mux::export(
                         left,
                         &batch.path(options.available(&stamp, "32x9", false)?)?,
@@ -754,18 +1020,24 @@ impl App {
                             right: Some(right),
                             fps: fps[0].max(fps[1]),
                             qp,
-                            leading: start % 10,
-                            trailing: (10 - end % 10) % 10,
+                            leading,
+                            trailing,
                         },
                     )?;
                     return batch.publish();
                 }
-                for (i, clip) in selected {
-                    let p = batch.path(options.available(
-                        &stamp,
-                        &(i + 1).to_string(),
-                        which == 2,
-                    )?)?;
+                let several = parts.len() > 1;
+                let mut written = [0; 2];
+                for n in 0..parts.len() {
+                    let (i, clip) = parts[n].clone();
+                    written[i] += 1;
+                    // Parts of one display are numbered from the oldest.
+                    let label = if parts.iter().filter(|(s, _)| *s == i).count() > 1 {
+                        format!("{}-part{}", i + 1, written[i])
+                    } else {
+                        (i + 1).to_string()
+                    };
+                    let p = batch.path(options.available(&stamp, &label, several)?)?;
                     mux::export(
                         clip,
                         &p,
@@ -775,8 +1047,8 @@ impl App {
                         mux::Edit {
                             qp,
                             fps: fps[i],
-                            leading: start % 10,
-                            trailing: (10 - end % 10) % 10,
+                            leading,
+                            trailing,
                             ..Default::default()
                         },
                     )?
@@ -786,7 +1058,10 @@ impl App {
             let result = run();
             let saved = result.is_ok();
             let msg = match result {
-                Ok(()) => tr_format!("Сохранено • {}", "Saved • {}", editor::stamp(end - start)),
+                Ok(()) => match note {
+                    Some(note) => format!("{note} • {length}"),
+                    None => tr_format!("Сохранено • {}", "Saved • {}", length),
+                },
                 Err(e) => {
                     journal::write("export failed");
                     e
@@ -830,6 +1105,15 @@ impl eframe::App for App {
             {
                 continue;
             }
+            // Only finish saving after Exit. Nothing may start recording again.
+            if self.exit != Exit::No
+                && !matches!(
+                    event,
+                    Event::Exit | Event::Done(..) | Event::PreferencesClosed(_)
+                )
+            {
+                continue;
+            }
             match event {
                 Event::Health(modes) => self.health(modes),
                 Event::Hot(id) => {
@@ -859,7 +1143,7 @@ impl eframe::App for App {
                 Event::Toggle => self.toggle(ctx),
                 Event::Pause => self.pause(),
                 Event::Quick => self.save(ctx, true),
-                Event::Exit => ctx.send_viewport_cmd(V::Close),
+                Event::Exit => self.quit(ctx),
                 Event::OpenPreferences => self.open_preferences(),
                 Event::Preference(pid, r) => self.preference_request(pid, r),
                 Event::PreferencesClosed(pid) => {
@@ -882,7 +1166,20 @@ impl eframe::App for App {
                         self.cfg.options.notify,
                     );
                     self.busy = false;
-                    self.status = msg
+                    self.status = msg;
+                    self.failed |= !saved;
+                    if let Some(job) = self.queue.pop_front() {
+                        self.export(ctx, job);
+                    } else if self.exit == Exit::AfterSaving {
+                        self.exit = Exit::Now;
+                        // Leave time to read the failure notice.
+                        let delay = if self.failed { 8 } else { 0 };
+                        let (c, t) = (ctx.clone(), self.tx.clone());
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(delay));
+                            post(&c, &t, Event::Exit);
+                        });
+                    }
                 }
                 Event::Thumb(g, i, data) => {
                     if g == self.generation && data.len() == 480 * 270 * 3 {
@@ -894,6 +1191,11 @@ impl eframe::App for App {
                     }
                 }
             }
+        }
+        // Alt+F4 on the overlay follows the same rule as the tray menu.
+        if self.busy && self.exit != Exit::Now && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(V::CancelClose);
+            self.quit(ctx);
         }
         if self.visible {
             if self.monitor.is_none() {

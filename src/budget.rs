@@ -8,21 +8,22 @@ pub fn default_mib() -> usize {
 
 // Evict by capture time, not by an equal split that starves a busy display.
 // In-progress groups and already pinned snapshots are never cut in half.
-pub fn trim(
-    mut video: [Option<MutexGuard<'_, Ring>>; 2],
+pub fn trim<'a>(
+    video: impl IntoIterator<Item = Option<MutexGuard<'a, Ring>>>,
     mut audio: Option<MutexGuard<'_, State>>,
     limit: usize,
 ) {
-    for ring in video.iter_mut().flatten() {
+    let mut video: Vec<_> = video.into_iter().flatten().collect();
+    for ring in &mut video {
         ring.limit = limit;
     }
     loop {
-        let bytes = video.iter().flatten().map(|r| r.stats().1).sum::<usize>()
+        let bytes = video.iter().map(|r| r.stats().1).sum::<usize>()
             + audio.as_ref().map_or(0, |s| s.bytes);
         if bytes <= limit {
             break;
         }
-        let first = video.iter().flatten().filter_map(|r| r.oldest_end()).min();
+        let first = video.iter().filter_map(|r| r.oldest_end()).min();
         let audio_cut = audio
             .as_ref()
             .and_then(|a| a.oldest())
@@ -30,7 +31,7 @@ pub fn trim(
         let Some(cut) = first.into_iter().chain(audio_cut).min() else {
             break;
         };
-        for r in video.iter_mut().flatten() {
+        for r in &mut video {
             r.evict_through(cut);
         }
         if let Some(state) = audio.as_mut() {
