@@ -22,12 +22,13 @@ pub struct Ring {
     building: Vec<u8>,
     bytes: usize,
     pub(crate) limit: usize,
+    last_segment: Option<Instant>,
 }
 #[derive(Default, Clone)]
 pub struct Clip(pub Vec<Segment>);
 impl Ring {
     pub fn last_complete(&self) -> Option<Instant> {
-        self.full.back().map(|s| s.end)
+        self.last_segment
     }
     pub fn oldest_end(&self) -> Option<Instant> {
         self.full.front().map(|s| s.end)
@@ -44,6 +45,7 @@ impl Ring {
         if p[1] & 0x5f == 0x40 && p[2] == 0 && !self.building.is_empty() {
             // The very first SDT may precede the first PAT.
             if self.building.len() > TS {
+                self.last_segment = Some(now);
                 self.bytes += self.building.len();
                 self.full.push_back(Segment {
                     data: Arc::from(self.building.as_slice()),

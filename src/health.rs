@@ -201,16 +201,33 @@ mod tests {
     #[test]
     #[ignore = "Kills only its own synthetic FFmpeg and verifies independent recovery"]
     fn recover_synthetic() {
+        recover(true);
+    }
+    #[test]
+    #[ignore = "Two actual DXGI displays in RAM, interrupt only the first test encoder"]
+    fn recover_dual_dxgi() {
+        recover(false);
+    }
+    fn recover(synthetic: bool) {
         let mut w = Watch::default();
         let mut rec = None;
-        let mut other = Some(Recorder::start(1, 30, 21, true).unwrap());
-        let launch = || Recorder::start(0, 30, 21, true);
-        let m = Some(mode(60));
+        let fps = if synthetic { 30 } else { 60 };
+        let other = Recorder::start(1, fps, 21, synthetic).unwrap();
+        let launch = || Recorder::start(0, fps, 21, synthetic);
+        let m = if synthetic {
+            Some(mode(60))
+        } else {
+            std::thread::sleep(Duration::from_millis(850));
+            crate::display::modes()[0]
+        };
         w.tick(&mut rec, m, Instant::now(), launch);
         let old = rec.as_ref().unwrap().pid();
         std::thread::sleep(Duration::from_secs(3));
         let snapshot = rec.as_ref().unwrap().clip();
         assert!(!snapshot.0.is_empty());
+        let other_before = other.clip().0.len();
+        assert!(other_before > 0);
+        let failure = Instant::now();
         rec.as_mut().unwrap().kill_for_test();
         for _ in 0..90 {
             std::thread::sleep(Duration::from_millis(100));
@@ -226,8 +243,19 @@ mod tests {
         let fresh = rec.as_ref().unwrap();
         assert_ne!(fresh.pid(), old);
         assert!(!fresh.clip().0.is_empty() && !w.recovering);
-        assert!(other.take().unwrap().clip().0.len() > snapshot.0.len());
+        let other_after = other.clip().0.len();
+        println!(
+            "Recovery including first segment {:?}, uninterrupted segments {} -> {}",
+            failure.elapsed(),
+            other_before,
+            other_after
+        );
+        assert!(other_after > other_before);
+        assert!(crate::capture::preview(fresh.clip().last(1)).is_ok());
         assert!(crate::capture::preview(snapshot.last(1)).is_ok());
+        if !synthetic {
+            return;
+        }
         let later = Instant::now() + STALL + Duration::from_secs(1);
         assert_eq!(
             w.tick(&mut rec, m, later, launch),

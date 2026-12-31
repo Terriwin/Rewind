@@ -72,4 +72,15 @@ fn shared_limit_respects_pins() {
     assert_eq!(audio.lock().unwrap().bytes, 16);
     trim([None, None], Some(audio.lock().unwrap()), 4);
     assert_eq!(audio.lock().unwrap().bytes, 4);
+    trim(
+        rings.each_ref().map(|r| Some(r.lock().unwrap())),
+        None,
+        TS * 4,
+    );
+    for r in &rings {
+        let ring = r.lock().unwrap();
+        assert_eq!(ring.stats().0, 0);
+        // Eviction does not imply a stalled encoder.
+        assert_eq!(ring.last_complete(), Some(now + Duration::from_secs(9)));
+    }
 }
