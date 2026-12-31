@@ -197,16 +197,31 @@ impl App {
                 "Live buffer   {}",
                 size(ram as f64)
             ));
-            let audio = self
+            let (audio, pcm) = self
                 .engine
                 .as_ref()
-                .map(|e| e.state.lock().unwrap().bytes)
-                .unwrap_or(0);
+                .map(|engine| {
+                    let state = engine.state.lock().unwrap();
+                    (state.bytes, state.pcm_bytes)
+                })
+                .unwrap_or_default();
             ui.weak(tr_format!(
                 "из них звук   {}",
                 "Audio   {}",
                 size(audio as f64)
             ));
+            if pcm > audio {
+                ui.weak(tr_format!(
+                    "Экономия   {}",
+                    "Saved   {}",
+                    size((pcm - audio) as f64)
+                ))
+                .on_hover_text(tr_format!(
+                    "До упаковки звук занимал {}. Все отсчёты сохраняются без потерь.",
+                    "Original PCM size was {}. Every sample is preserved losslessly.",
+                    size(pcm as f64)
+                ));
+            }
         });
         if let Some((bytes, rough)) = self.estimate() {
             ui.label(tr_format!("Выбрано   {}       Оценка экспорта   ≈ {}{}","Selected   {}       Estimated export   ≈ {}{}",crate::editor::stamp(self.end-self.start),size(bytes),if rough{crate::language::tr("   •   с перекодированием","   •   re-encoded")}else{""})).on_hover_text(crate::language::tr("Оценка по сжатым фрагментам и выбранным дорожкам. Реальный размер зависит от контейнера и кодирования.","Estimate based on compressed segments and selected audio. Actual size depends on encoding and container."));
