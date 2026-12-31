@@ -265,7 +265,7 @@ impl App {
         let keys = GlobalHotKeyManager::new()?;
         let mut status = String::new();
         let toggle = HotKey::new(Some(Modifiers::ALT), Code::Backslash);
-        if keys.register(toggle).is_err() {
+        if !std::env::args().any(|a| a == "--self-test") && keys.register(toggle).is_err() {
             status = crate::language::tr(
                 "Alt + \\ занято. Открывай через трей.",
                 "Alt + \\ is busy. Open Rewind from the tray.",
@@ -655,12 +655,19 @@ impl App {
             self.clear()
         }
         ctx.send_viewport_cmd(V::Visible(self.visible));
-        if self.visible {
+        if self.visible && self.smoke.is_none() {
             ctx.send_viewport_cmd(V::Focus)
         }
     }
 }
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        // Keep real clicks and shortcuts from changing the synthetic timeline.
+        if self.smoke.is_some() {
+            input.events.clear();
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
             if self.benchmark && !matches!(event, Event::HideStartup | Event::Exit) {
@@ -802,7 +809,30 @@ impl eframe::App for App {
                 }
                 if s.elapsed().as_secs() > 6 {
                     if !self.checked {
-                        std::process::exit(2)
+                        for rec in self.rec.iter().flatten() {
+                            eprintln!(
+                                "synthetic recorder {:?}, error {:?}",
+                                rec.ring.lock().unwrap().stats(),
+                                rec.error.lock().unwrap()
+                            );
+                        }
+                        eprintln!(
+                            "available {}, follow {}, paused {}",
+                            self.available, self.follow, self.cfg.paused
+                        );
+                        let code = if self.available < 2 {
+                            21
+                        } else if self.thumbs.iter().any(Option::is_none) {
+                            22
+                        } else if self.editor.open {
+                            23
+                        } else if self.mixing {
+                            24
+                        } else {
+                            25
+                        };
+                        self.rec = Default::default();
+                        std::process::exit(code)
                     }
                     ctx.send_viewport_cmd(V::Close)
                 }
@@ -847,7 +877,8 @@ fn main() -> eframe::Result {
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([736., 590.])
-            .with_active(!tray)
+            .with_active(!tray && !arg("--self-test"))
+            .with_mouse_passthrough(arg("--self-test"))
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top(),
