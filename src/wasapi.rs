@@ -84,6 +84,19 @@ fn process_client(pid: u32) -> wc::Result<IAudioClient> {
 fn devices() -> wc::Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
+// GetId allocates a COM task buffer owned by the caller.
+pub fn endpoint_id(mic: bool) -> Option<String> {
+    unsafe {
+        let endpoint = devices()
+            .ok()?
+            .GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole)
+            .ok()?;
+        let id = endpoint.GetId().ok()?;
+        let value = id.to_string().ok();
+        CoTaskMemFree(Some(id.0.cast()));
+        value
+    }
+}
 pub fn sessions() -> wc::Result<BTreeMap<u32, String>> {
     let mut names = BTreeMap::new();
     let mut result = BTreeMap::new();

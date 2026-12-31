@@ -156,6 +156,7 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             if let Err(e) = run(&shared, rx, config) {
+                crate::journal::write("WASAPI worker failed");
                 shared
                     .lock()
                     .unwrap()
@@ -184,6 +185,21 @@ impl Drop for Engine {
         }
     }
 }
+#[derive(Default)]
+struct Endpoints {
+    ids: [Option<String>; 2],
+}
+impl Endpoints {
+    fn changed(&mut self, mic: bool, current: Option<String>) -> bool {
+        let last = &mut self.ids[usize::from(mic)];
+        if *last == current {
+            return false;
+        }
+        *last = current;
+        true
+    }
+}
+
 fn run(
     shared: &Mutex<State>,
     rx: mpsc::Receiver<Option<Config>>,
@@ -192,15 +208,43 @@ fn run(
     let _com = wasapi::Apartment::enter()?;
     let mut streams = BTreeMap::<u32, (String, Stream)>::new();
     let mut scan = Instant::now();
-    loop {
+    let mut endpoints = Endpoints::default();
+    let mut degraded = false;
+    'capture: loop {
         if Instant::now() >= scan {
+            let mut errors = BTreeMap::new();
+            for (id, mic, enabled) in [
+                (MIC, true, cfg.mic),
+                (SYSTEM, false, cfg.mode == Mode::Simple),
+            ] {
+                if enabled
+                    && endpoints.changed(mic, wasapi::endpoint_id(mic))
+                    && streams.remove(&id).is_some()
+                {
+                    crate::journal::write(if mic {
+                        "default microphone changed"
+                    } else {
+                        "default output changed"
+                    });
+                }
+            }
             let mut sources = if cfg.mode == Mode::Simple {
                 BTreeMap::from([(SYSTEM, SYSTEM_NAME.into())])
             } else {
-                wasapi::sessions()?
+                match wasapi::sessions() {
+                    Ok(s) => s,
+                    Err(error) => {
+                        errors.insert("WASAPI".into(), error.to_string());
+                        // A failed enumeration must not tear down healthy inputs.
+                        streams
+                            .iter()
+                            .filter(|(id, _)| **id != SYSTEM && **id != MIC)
+                            .map(|(id, (name, _))| (*id, name.clone()))
+                            .collect()
+                    }
+                }
             };
             sources.insert(MIC, MIC_NAME.into());
-            let mut errors = BTreeMap::new();
             streams.retain(|id, (name, _)| sources.get(id) == Some(name) && cfg.records(name));
             for (&id, name) in &sources {
                 if !cfg.records(name) || streams.contains_key(&id) {
@@ -213,6 +257,14 @@ fn run(
                     );
                     continue;
                 }
+                match rx.try_recv() {
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break 'capture,
+                    Ok(Some(next)) => {
+                        cfg = next;
+                        continue 'capture;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
                 match Stream::open(id) {
                     Ok(s) => {
                         streams.insert(id, (name.clone(), s));
@@ -221,6 +273,14 @@ fn run(
                         errors.insert(name.clone(), e.to_string());
                     }
                 }
+            }
+            if degraded == errors.is_empty() {
+                degraded = !errors.is_empty();
+                crate::journal::write(if degraded {
+                    "audio input unavailable"
+                } else {
+                    "audio inputs restored"
+                });
             }
             let mut state = shared.lock().unwrap();
             state.active = sources.into_values().collect();
@@ -231,6 +291,11 @@ fn run(
         streams.retain(|_, (name, stream)| {
             let res = stream.read(|at, samples| shared.lock().unwrap().push(name, at, samples));
             if let Err(e) = res {
+                if !degraded {
+                    crate::journal::write("audio stream interrupted");
+                    degraded = true;
+                }
+                scan = Instant::now() + Duration::from_millis(250);
                 shared
                     .lock()
                     .unwrap()
@@ -255,6 +320,17 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_devices_reconnect_independently() {
+        let mut endpoints = Endpoints::default();
+        assert!(endpoints.changed(true, Some("mic".into())));
+        assert!(endpoints.changed(false, Some("headphones".into())));
+        assert!(!endpoints.changed(true, Some("mic".into())));
+        assert!(endpoints.changed(false, Some("speakers".into())));
+        assert!(endpoints.changed(true, None));
+        assert!(!endpoints.changed(true, None));
+        assert!(endpoints.changed(true, Some("mic".into())));
+    }
     #[test]
     fn routing() {
         let mut cfg = Config::default();
