@@ -1,3 +1,22 @@
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+impl Codec {
+    pub fn encoder(self) -> &'static str {
+        match self {
+            Self::H264 => "h264_nvenc",
+            Self::Hevc => "hevc_nvenc",
+            Self::Av1 => "av1_nvenc",
+        }
+    }
+    pub fn format(self) -> &'static str {
+        if self == Self::Av1 { "ivf" } else { "mpegts" }
+    }
+}
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -13,11 +32,13 @@ const MAX_SCRATCH: usize = 2 * 1024 * 1024;
 const LIMIT: usize = 1536 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Segment {
+    pub codec: Codec,
     pub data: Arc<[u8]>,
     pub end: Instant,
 }
 #[derive(Default)]
 pub struct Ring {
+    pub codec: Codec,
     full: VecDeque<Segment>,
     building: Vec<u8>,
     bytes: usize,
@@ -52,17 +73,7 @@ impl Ring {
         if p[1] & 0x5f == 0x40 && p[2] == 0 && !self.building.is_empty() {
             // The very first SDT may precede the first PAT.
             if self.building.len() > TS {
-                self.last_segment = Some(now);
-                self.bytes += self.building.len();
-                self.full.push_back(Segment {
-                    data: Arc::from(self.building.as_slice()),
-                    end: now,
-                });
-                while self.full.len() > self.seconds.unwrap_or(300)
-                    || self.bytes > (if self.limit == 0 { LIMIT } else { self.limit })
-                {
-                    self.bytes -= self.full.pop_front().unwrap().data.len();
-                }
+                self.complete(Arc::from(self.building.as_slice()), now);
             }
             self.building.clear();
             if self.building.capacity() > MAX_SCRATCH {
@@ -74,6 +85,20 @@ impl Ring {
         }
         self.building.extend_from_slice(p);
         Ok(())
+    }
+    pub fn complete(&mut self, data: Arc<[u8]>, now: Instant) {
+        self.last_segment = Some(now);
+        self.bytes += data.len();
+        self.full.push_back(Segment {
+            data,
+            codec: self.codec,
+            end: now,
+        });
+        while self.full.len() > self.seconds.unwrap_or(300)
+            || self.bytes > (if self.limit == 0 { LIMIT } else { self.limit })
+        {
+            self.bytes -= self.full.pop_front().unwrap().data.len();
+        }
     }
     pub fn snapshot(&self) -> Clip {
         Clip(self.full.iter().cloned().collect())
@@ -89,9 +114,22 @@ impl Clip {
     pub fn range(&self, start: usize, end: usize) -> Self {
         Self(self.0[start..end].to_vec())
     }
+    pub fn codec(&self) -> Codec {
+        self.0.first().map(|s| s.codec).unwrap_or_default()
+    }
+    pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().enumerate().map(|(i, s)| {
+            // Each AV1 second is independently readable, but a stream has one IVF header.
+            if i > 0 && s.codec == Codec::Av1 {
+                &s.data[32..]
+            } else {
+                &s.data[..]
+            }
+        })
+    }
     pub fn write(&self, mut w: impl Write) -> io::Result<()> {
-        for s in &self.0 {
-            w.write_all(&s.data)?
+        for bytes in self.chunks() {
+            w.write_all(bytes)?
         }
         Ok(())
     }

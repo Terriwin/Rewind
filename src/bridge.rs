@@ -122,7 +122,8 @@ impl Settings {
         Ok(())
     }
     pub fn changes_video(&self, other: &Self) -> bool {
-        self.enabled != other.enabled
+        self.options.codec != other.options.codec
+            || self.enabled != other.enabled
             || self.fps != other.fps
             || self.options.cbr != other.options.cbr
             || if self.options.cbr {

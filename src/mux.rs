@@ -80,8 +80,8 @@ impl Pipe {
     }
     pub fn video(mut self, stop: Arc<AtomicBool>, clip: Clip) -> io::Result<()> {
         self.connect(&stop)?;
-        for segment in clip.0 {
-            for block in segment.data.chunks(32768) {
+        for bytes in clip.chunks() {
+            for block in bytes.chunks(32768) {
                 let mut remaining = block;
                 while !remaining.is_empty() {
                     if stop.load(Ordering::Acquire) {
@@ -247,7 +247,7 @@ fn encode(
     let mut video = None;
     if let Some(right) = edit.right {
         let pipe = Pipe::open().map_err(|e| e.to_string())?;
-        args.extend(["-f", "mpegts", "-i", &pipe.path].map(String::from));
+        args.extend(["-f", right.codec().format(), "-i", &pipe.path].map(String::from));
         video = Some((pipe, right));
         let fps = edit.fps;
         let filter = format!(
@@ -267,7 +267,7 @@ fn encode(
         args.extend(
             [
                 "-c:v",
-                "h264_nvenc",
+                clip.codec().encoder(),
                 "-preset",
                 "p4",
                 "-rc",
@@ -292,6 +292,9 @@ fn encode(
         }
     } else {
         args.extend(["-c:v".into(), "copy".into()]);
+    }
+    if clip.codec() == crate::buffer::Codec::Hevc {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
     }
     if count > 0 {
         args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
@@ -640,4 +643,82 @@ fn live_panorama() {
     println!("{text}");
     assert!(text.contains("h264,3840,1080,138"));
     assert!(text.matches("aac").count() >= 2);
+}
+
+#[test]
+#[ignore = "Uses NVENC to verify a 32:9 cut on synthetic inputs"]
+fn nvenc_formats() {
+    use crate::buffer::Codec;
+    for (codec, name) in [(Codec::Hevc, "hevc"), (Codec::Av1, "av1")] {
+        let rec = capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
+        thread::sleep(Duration::from_millis(4920));
+        let clip = rec.clip().last(3);
+        drop(rec);
+        assert_eq!(clip.0.len(), 3, "{codec:?}");
+        for i in 0..3 {
+            assert_eq!(
+                capture::preview(clip.range(i, i + 1)).unwrap().len(),
+                480 * 270 * 3
+            );
+        }
+        let path = format!("target/wide-{}.mp4", std::process::id());
+        let mut audio = Snapshot::new();
+        audio.insert(
+            "Voice".into(),
+            vec![Packet {
+                at: clip.0[0].end - Duration::from_secs(1),
+                samples: vec![50; 288000].into(),
+            }],
+        );
+        for (wide, trim) in [(false, false), (true, true), (false, true)] {
+            export(
+                clip.clone(),
+                &path,
+                &audio,
+                true,
+                true,
+                Edit {
+                    right: wide.then(|| clip.clone()),
+                    leading: if trim { 3 } else { 0 },
+                    trailing: if trim { 8 } else { 0 },
+                    fps: 30,
+                    qp: 21,
+                },
+            )
+            .unwrap();
+            let out = capture::probe()
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_name,width,height,duration,nb_frames",
+                    "-of",
+                    "csv=p=0",
+                    &path,
+                ])
+                .output()
+                .unwrap();
+            let info = String::from_utf8_lossy(&out.stdout);
+            println!("{info}");
+            assert!(info.starts_with(name));
+            if !trim {
+                assert!(info.contains("480,270,3.000000,90"));
+            } else {
+                assert!(info.contains(if wide {
+                    "3840,1080,1.900000,57"
+                } else {
+                    "480,270,1.900000,57"
+                }));
+                assert_eq!(info.matches("aac,1.900000").count(), 2);
+            }
+            assert!(
+                capture::ff()
+                    .args(["-xerror", "-i", &path, "-f", "null", "-"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 }

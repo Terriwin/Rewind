@@ -97,14 +97,14 @@ fn run(
         "-analyzeduration",
         "1",
         "-f",
-        "mpegts",
+        req.left.codec().format(),
         "-i",
         "pipe:0",
     ]);
     let mut pipe = None;
     if let Some(right) = req.right {
         let p = mux::Pipe::open().map_err(|e| e.to_string())?;
-        cmd.args(["-threads","2","-probesize","65536","-analyzeduration","1","-f","mpegts","-i",&p.path,"-filter_complex","[0:v]setpts=PTS-STARTPTS,fps=30,scale=320:180[l];[1:v]setpts=PTS-STARTPTS,fps=30,scale=320:180[r];[l][r]hstack=shortest=1"]);
+        cmd.args(["-threads","2","-probesize","65536","-analyzeduration","1","-f",right.codec().format(),"-i",&p.path,"-filter_complex","[0:v]setpts=PTS-STARTPTS,fps=30,scale=320:180[l];[1:v]setpts=PTS-STARTPTS,fps=30,scale=320:180[r];[l][r]hstack=shortest=1"]);
         pipe = Some((p, right));
     } else {
         cmd.args(["-vf", "fps=30,scale=640:360:flags=fast_bilinear"]);

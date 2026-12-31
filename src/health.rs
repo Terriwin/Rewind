@@ -159,6 +159,7 @@ impl crate::App {
                         qp,
                         false,
                         self.cfg.options.cbr.then_some(self.cfg.options.mbps[i]),
+                        self.cfg.options.codec,
                     )
                 })
             {

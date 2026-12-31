@@ -84,7 +84,7 @@ impl Recorder {
         self.child.id()
     }
     pub fn start(index: usize, fps: u32, qp: u32, synthetic: bool) -> Result<Self, String> {
-        Self::with_rate(index, fps, qp, synthetic, None)
+        Self::with_rate(index, fps, qp, synthetic, None, Codec::H264)
     }
     pub fn with_rate(
         index: usize,
@@ -92,6 +92,7 @@ impl Recorder {
         qp: u32,
         synthetic: bool,
         mbps: Option<u32>,
+        codec: Codec,
     ) -> Result<Self, String> {
         let input = if synthetic {
             format!("testsrc2=size=480x270:rate={fps}")
@@ -114,9 +115,13 @@ impl Recorder {
             &input,
             "-an",
             "-c:v",
-            if synthetic { "libx264" } else { "h264_nvenc" },
+            if synthetic && codec == Codec::H264 {
+                "libx264"
+            } else {
+                codec.encoder()
+            },
         ]);
-        if synthetic {
+        if synthetic && codec == Codec::H264 {
             c.args(["-preset", "ultrafast", "-sc_threshold", "0"]);
         } else {
             c.args(["-preset", "p4", "-tune", "ll", "-no-scenecut", "1"]);
@@ -127,32 +132,34 @@ impl Recorder {
                 c.args(["-rc", "constqp", "-qp", &qp.to_string()]);
             }
         }
-        let mut child = c
-            .args([
-                "-r",
-                &fps.to_string(),
-                "-fps_mode",
-                "cfr",
-                "-bf",
-                "0",
-                "-g",
-                &fps.to_string(),
-                "-forced-idr",
-                "1",
-                "-force_key_frames",
-                "expr:gte(t,n_forced*1)",
-                "-f",
-                "mpegts",
+        c.args([
+            "-r",
+            &fps.to_string(),
+            "-fps_mode",
+            "cfr",
+            "-bf",
+            "0",
+            "-g",
+            &fps.to_string(),
+            "-forced-idr",
+            "1",
+            "-force_key_frames",
+            "expr:gte(t,n_forced*1)",
+            "-f",
+            codec.format(),
+        ]);
+        if codec != Codec::Av1 {
+            c.args([
                 "-pat_period",
                 "3600",
                 "-sdt_period",
                 "3600",
                 "-muxdelay",
                 "0",
-                "-flush_packets",
-                "1",
-                "pipe:1",
-            ])
+            ]);
+        }
+        let mut child = c
+            .args(["-flush_packets", "1", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -161,6 +168,7 @@ impl Recorder {
         let mut stream = BufReader::with_capacity(TS * 256, child.stdout.take().unwrap());
         let stderr = child.stderr.take().unwrap();
         let ring = Arc::new(Mutex::new(Ring::default()));
+        ring.lock().unwrap().codec = codec;
         let shared = ring.clone();
         let error = Arc::new(Mutex::new(String::new()));
         let fault = error.clone();
@@ -169,7 +177,12 @@ impl Recorder {
         let progress_reader = thread::spawn(move || progress(stderr, feed, fault));
         let fault = error.clone();
         let reader = thread::spawn(move || {
-            if let Err(e) = drain_transport(&mut stream, &shared) {
+            let result = if codec == Codec::Av1 {
+                drain_ivf(&mut stream, &shared, fps)
+            } else {
+                drain_transport(&mut stream, &shared)
+            };
+            if let Err(e) = result {
                 *fault.lock().unwrap() = e.to_string();
             }
             let mut e = fault.lock().unwrap();
@@ -232,7 +245,7 @@ pub fn convert(clip: Clip, args: &[&str]) -> Result<Vec<u8>, String> {
         return Err("Empty buffer".into());
     }
     let mut child = ff()
-        .args(["-f", "mpegts", "-i", "pipe:0"])
+        .args(["-f", clip.codec().format(), "-i", "pipe:0"])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -252,7 +265,12 @@ pub fn convert(clip: Clip, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 pub fn export(clip: Clip, path: &str) -> Result<(), String> {
-    convert(clip, &["-map", "0:v:0", "-c:v", "copy", "-n", path]).map(|_| ())
+    let mut args = vec!["-map", "0:v:0", "-c:v", "copy"];
+    if clip.codec() == Codec::Hevc {
+        args.extend(["-tag:v", "hvc1"]);
+    }
+    args.extend(["-n", path]);
+    convert(clip, &args).map(|_| ())
 }
 pub fn preview(clip: Clip) -> Result<Vec<u8>, String> {
     convert(
@@ -341,7 +359,7 @@ fn packet_batches_preserve_gops() {
 #[test]
 #[ignore = "One live DXGI stream encoded to memory at 12 Mbps"]
 fn live_cbr() {
-    let r = Recorder::with_rate(0, 60, 21, false, Some(12)).unwrap();
+    let r = Recorder::with_rate(0, 60, 21, false, Some(12), Codec::H264).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(5));
     let clip = r.clip();
     assert!(clip.0.len() >= 3, "{}", r.error.lock().unwrap());
@@ -351,4 +369,71 @@ fn live_cbr() {
         r.stats.lock().unwrap().mbps
     );
     assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
+}
+
+// NVENC emits a closed GOP each second, with no reordered frames. Never hold
+// the history lock during pipe I/O. Reject broken framing before allocating.
+fn drain_ivf(stream: &mut impl Read, shared: &Mutex<Ring>, fps: u32) -> std::io::Result<()> {
+    use std::io::Error;
+    let mut header = [0; 32];
+    stream.read_exact(&mut header)?;
+    if &header[..12] != b"DKIF\0\0\x20\0AV01"
+        || u32::from_le_bytes(header[16..20].try_into().unwrap()) != fps
+        || header[20..24] != 1u32.to_le_bytes()
+        || fps == 0
+    {
+        return Err(Error::other("Unexpected AV1 IVF header"));
+    }
+    let mut group = Vec::new();
+    let mut last = None;
+    loop {
+        group.extend_from_slice(&header);
+        for _ in 0..fps {
+            let mut frame = [0; 12];
+            stream.read_exact(&mut frame)?;
+            let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+            let pts = u64::from_le_bytes(frame[4..].try_into().unwrap());
+            if len == 0
+                || group.len() + 12 + len > 64 * 1024 * 1024
+                || last.is_some_and(|p: u64| p.checked_add(1) != Some(pts))
+            {
+                return Err(Error::other("Invalid AV1 frame size or timestamp"));
+            }
+            last = Some(pts);
+            group.extend_from_slice(&frame);
+            let start = group.len();
+            group.resize(start + len, 0);
+            stream.read_exact(&mut group[start..])?;
+        }
+        let bytes = Arc::from(group.as_slice());
+        shared.lock().unwrap().complete(bytes, Instant::now());
+        group.clear();
+        if group.capacity() > 2 * 1024 * 1024 {
+            group = Vec::new();
+        }
+    }
+}
+
+#[test]
+#[ignore = "Live DXGI for both displays. Only counters and decoded sizes leave RAM."]
+fn dual_codecs() {
+    use std::time::Duration;
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        let rec = [0, 1].map(|i| Recorder::with_rate(i, 60, 21, false, Some(12), codec).unwrap());
+        let monitor = crate::metrics::Monitor::start();
+        thread::sleep(Duration::from_secs(6));
+        println!("{codec:?} {:?}", monitor.latest.lock().unwrap());
+        for r in &rec {
+            let stats = *r.stats.lock().unwrap();
+            let clip = r.clip();
+            println!("{codec:?} {}s {stats:?}", clip.0.len());
+            assert!(clip.0.len() >= 4, "{}", r.error.lock().unwrap());
+            // Static screens can undershoot the target. Check the complete seconds, not one progress tick.
+            let avg = clip.0.iter().map(|s| s.data.len()).sum::<usize>() as f64 * 8e-6
+                / clip.0.len() as f64;
+            println!("mean={avg:.2} Mbps");
+            assert!(stats.fps > 50. && avg > 0. && avg < 18. && stats.drops == 0);
+            assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
+        }
+    }
 }
