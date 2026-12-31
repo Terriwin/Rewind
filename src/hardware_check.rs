@@ -83,6 +83,7 @@ pub fn run() -> i32 {
         report.loopback_error.is_none()
     );
     if report.ffmpeg.is_none() {
+        println!("Place ffmpeg.exe next to rewind.exe or add FFmpeg to PATH.");
         return 2;
     }
     let devices = encoder::adapters();
@@ -120,7 +121,7 @@ pub fn run() -> i32 {
     println!("Passed={passed} failed={failed}");
     if failed > 0 {
         3
-    } else if passed == 0 {
+    } else if passed == 0 || !report.desktop || !report.aac {
         2
     } else {
         0

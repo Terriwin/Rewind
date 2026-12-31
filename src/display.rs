@@ -197,6 +197,8 @@ fn topology() {
         rect: [0, 0, 1280, 720],
         ..base
     }));
+    assert!(!base.same_signal(Mode { adapter: 1, ..base }));
+    assert!(!base.same_signal(Mode { output: 1, ..base }));
     assert_eq!(layout([main, upper]).order, [1, 0]);
     assert_eq!(layout([main, left]).order, [1, 0]);
     assert_eq!(layout([None, main]).primary, 1);

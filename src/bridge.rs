@@ -263,6 +263,22 @@ impl App {
     }
 }
 #[test]
+fn migrate_encoder_preferences() {
+    use crate::encoder::Backend;
+    let old = Settings::default();
+    let mut json = serde_json::to_value(&old).unwrap();
+    json["options"].as_object_mut().unwrap().remove("backend");
+    let mut next: Settings = serde_json::from_value(json).unwrap();
+    assert_eq!(next.options.backend, None);
+    assert!(!next.changes_video(&old));
+    for b in Backend::ALL {
+        next.options.backend = Some(b);
+        assert!(next.changes_video(&old));
+        let read: Settings = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+        assert_eq!(read.options.backend, Some(b));
+    }
+}
+#[test]
 fn validate_preferences() {
     let mut s = Settings::default();
     s.validate().unwrap();

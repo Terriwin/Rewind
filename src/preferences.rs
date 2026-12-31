@@ -975,6 +975,19 @@ mod tests {
         }
     }
     #[test]
+    fn capabilities_are_specific_to_adapter_and_rate_mode() {
+        let mut support = Support::default();
+        assert_eq!(support.codecs(false, None), [None; 3]);
+        support.0[0] = [[Some(false); 3]; 3];
+        support.0[0][Backend::Qsv as usize][Codec::Hevc as usize] = Some(true);
+        assert_eq!(
+            support.codecs(false, None),
+            [Some(false), Some(true), Some(false)]
+        );
+        assert_eq!(support.codecs(false, Some(Backend::Amf)), [Some(false); 3]);
+        assert_eq!(support.codecs(true, None), [None; 3]);
+    }
+    #[test]
     fn settings_clicks_and_apply() {
         let ctx = egui::Context::default();
         let data = Rc::new(RefCell::new(Vec::new()));
