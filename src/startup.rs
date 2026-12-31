@@ -93,7 +93,12 @@ pub fn set(on: bool) -> io::Result<()> {
 }
 pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("json.new");
-    std::fs::write(&tmp, data)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     if unsafe {
         MoveFileExW(

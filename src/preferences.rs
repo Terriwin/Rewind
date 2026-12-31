@@ -854,7 +854,11 @@ impl Preferences {
             .show(ui, |ui| {
                 ui.add_space(8.);
                 ui.label(RichText::new("Rewind").size(23.).strong().color(C::WHITE));
-                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                ui.weak(if crate::profile::portable_dir().is_some() {
+                    concat!("v", env!("CARGO_PKG_VERSION"), " · Portable")
+                } else {
+                    concat!("v", env!("CARGO_PKG_VERSION"))
+                });
                 ui.add_space(14.);
                 for (n, title) in pages.iter().enumerate() {
                     if ui

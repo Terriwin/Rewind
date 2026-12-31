@@ -25,7 +25,7 @@ pub fn ff() -> Command {
     let ffmpeg = std::env::current_exe()
         .ok()
         .map(|p| p.with_file_name("ffmpeg.exe"))
-        .filter(|p| p.is_file())
+        .filter(|p| crate::profile::portable_dir().is_some() || p.is_file())
         .unwrap_or_else(|| "ffmpeg.exe".into());
     let mut c = Command::new(ffmpeg);
     c.creation_flags(0x08000000)

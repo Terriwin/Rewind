@@ -83,7 +83,7 @@ pub fn run() -> i32 {
         report.loopback_error.is_none()
     );
     if report.ffmpeg.is_none() {
-        println!("Place ffmpeg.exe next to rewind.exe or add FFmpeg to PATH.");
+        println!("{}", report.video_warning().unwrap_or("FFmpeg missing"));
         return 2;
     }
     let devices = encoder::adapters();

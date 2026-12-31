@@ -8,10 +8,7 @@ pub fn write(message: &str) {
     let Ok(_lock) = LOCK.lock() else {
         return;
     };
-    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let _ = append(&Path::new(&dir).join("Rewind"), message);
+    let _ = append(crate::prefs().parent().unwrap(), message);
 }
 fn append(dir: &Path, message: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;

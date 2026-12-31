@@ -99,7 +99,12 @@ impl Report {
         }
     }
     pub fn video_warning(&self) -> Option<&'static str> {
-        if self.ffmpeg.is_none() {
+        if self.ffmpeg.is_none() && crate::profile::portable_dir().is_some() {
+            Some(tr(
+                "Проверь ffmpeg.exe рядом с Rewind.exe. Распакуй весь архив.",
+                "Extract the entire archive. Keep ffmpeg.exe next to Rewind.exe.",
+            ))
+        } else if self.ffmpeg.is_none() {
             Some(tr(
                 "FFmpeg не запустился. Проверь ffmpeg.exe рядом с Rewind или в PATH.",
                 "Cannot run FFmpeg. Check ffmpeg.exe next to Rewind or on PATH.",

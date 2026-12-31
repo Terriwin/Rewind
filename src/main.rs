@@ -19,6 +19,7 @@ mod options;
 mod panel;
 mod pcm;
 mod preferences;
+mod profile;
 mod publication;
 mod startup;
 mod widget;
@@ -95,14 +96,15 @@ fn overlay_capture_roundtrip() {
     }
 }
 fn output() -> PathBuf {
+    if let Some(dir) = profile::portable_dir() {
+        return dir.join("Clips");
+    }
     PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
         .join("Videos")
         .join("Rewind")
 }
 fn prefs() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-        .join("Rewind")
-        .join("settings.json")
+    profile::path()
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 struct Settings {
@@ -144,7 +146,10 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let s: Self = serde_json::from_slice(&data)?;
+        Self::decode(&data)
+    }
+    fn decode(data: &[u8]) -> std::io::Result<Self> {
+        let s: Self = serde_json::from_slice(data)?;
         if s.options.validate().is_err()
             || !(512..=16384).contains(&s.memory_mib)
             || s.quick > 3
@@ -160,9 +165,7 @@ impl Settings {
     }
 
     fn save(&self) -> std::io::Result<()> {
-        let path = prefs();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        startup::replace(&path, &serde_json::to_vec_pretty(self)?)
+        profile::save(&prefs(), self, profile::portable_dir().is_some())
     }
 }
 enum Event {
@@ -362,8 +365,19 @@ impl App {
                 ..Settings::default()
             }
         } else {
-            match Settings::load(&prefs()) {
-                Ok(cfg) => cfg,
+            match profile::open() {
+                Ok((cfg, recovered)) => {
+                    if recovered {
+                        language::set(cfg.english);
+                        status = crate::language::tr(
+                            "Настройки восстановлены из копии. Запись на паузе.",
+                            "Settings restored from backup. Recording paused.",
+                        )
+                        .into();
+                        journal::write("profile restored on pause");
+                    }
+                    cfg
+                }
                 Err(e) => {
                     status = tr_format!(
                         "Ошибка настроек • запись приостановлена: {e}",
@@ -1042,6 +1056,22 @@ fn main() -> eframe::Result {
     let tray = arg("--tray") || arg("--benchmark-video");
     if !arg("--self-test") && !startup::single(tray).unwrap_or_else(|_| std::process::exit(1)) {
         return Ok(());
+    }
+    if let Some(dir) = profile::portable_dir()
+        && !arg("--self-test")
+        && let Err(message) = profile::check_package(dir)
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                windows_sys::w!("Rewind Portable"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        std::process::exit(2);
     }
     let opts = eframe::NativeOptions {
         centered: true,
