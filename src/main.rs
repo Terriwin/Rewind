@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #[macro_use]
 mod language;
+mod bridge;
 mod budget;
 mod buffer;
 mod capture;
@@ -10,19 +11,18 @@ mod health;
 mod journal;
 mod metrics;
 mod mixer;
+mod notify;
 mod options;
 mod panel;
 mod pcm;
+mod preferences;
 mod publication;
 mod startup;
 mod widget;
 use buffer::Clip;
 use capture::Recorder;
 use eframe::egui::{self, ViewportCommand as V};
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
-};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     path::PathBuf,
@@ -171,7 +171,10 @@ enum Event {
     Pause,
     Quick,
     Exit,
-    Done(String),
+    Done(String, bool),
+    OpenPreferences,
+    Preference(u32, bridge::Request),
+    PreferencesClosed(u32),
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
@@ -197,7 +200,7 @@ struct App {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     cfg: Settings,
-    draft: Settings,
+    preferences: Option<bridge::Bridge>,
     rec: [Option<Recorder>; 2],
     frozen: [Clip; 2],
     chosen: usize,
@@ -205,7 +208,6 @@ struct App {
     end: usize,
     available: usize,
     visible: bool,
-    settings: bool,
     status: String,
     thumbs: [Option<egui::TextureHandle>; 2],
     generation: u64,
@@ -247,6 +249,7 @@ impl App {
                 "quick",
                 crate::language::tr("Сохранить откат", "Save replay"),
             ),
+            ("settings", crate::language::tr("Настройки", "Settings")),
             ("exit", crate::language::tr("Выйти", "Exit")),
         ] {
             let item = MenuItem::with_id(id, label, true, None);
@@ -276,6 +279,7 @@ impl App {
                 match e.id.0.as_str() {
                     "pause" => Event::Pause,
                     "quick" => Event::Quick,
+                    "settings" => Event::OpenPreferences,
                     "exit" => Event::Exit,
                     _ => Event::Toggle,
                 },
@@ -283,14 +287,6 @@ impl App {
         }));
         let keys = GlobalHotKeyManager::new()?;
         let mut status = String::new();
-        let toggle = HotKey::new(Some(Modifiers::ALT), Code::Backslash);
-        if !std::env::args().any(|a| a == "--self-test") && keys.register(toggle).is_err() {
-            status = crate::language::tr(
-                "Alt + \\ занято. Открывай через трей.",
-                "Alt + \\ is busy. Open Rewind from the tray.",
-            )
-            .into()
-        }
         let (c, t) = (ctx.clone(), tx.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state == HotKeyState::Pressed {
@@ -386,7 +382,7 @@ impl App {
             extra: vec![],
             tx,
             rx,
-            draft: cfg.clone(),
+            preferences: None,
             cfg,
             rec: Default::default(),
             frozen: Default::default(),
@@ -395,7 +391,6 @@ impl App {
             end: 0,
             available: 0,
             visible: !tray_mode,
-            settings: false,
             engine: None,
             pinned: Default::default(),
             omit: Default::default(),
@@ -420,9 +415,11 @@ impl App {
     fn translate(&mut self) {
         language::set(self.cfg.english);
         self.layout = display::detect();
+        self.items[0].set_text(format!("Rewind    {}", self.cfg.options.menu_key));
         for (item, label) in self.items.iter().skip(1).zip([
             crate::language::tr("Пауза / Продолжить", "Pause / Resume"),
             crate::language::tr("Сохранить откат", "Save replay"),
+            crate::language::tr("Настройки", "Settings"),
             crate::language::tr("Выйти", "Exit"),
         ]) {
             item.set_text(label);
@@ -432,7 +429,11 @@ impl App {
         for h in self.extra.drain(..).flatten() {
             let _ = self.keys.unregister(h);
         }
-        for s in &self.cfg.binds {
+        if self.smoke.is_some() || self.benchmark {
+            self.extra = vec![None; 4];
+            return;
+        }
+        for s in self.cfg.keys() {
             let h = s
                 .trim()
                 .parse::<HotKey>()
@@ -482,9 +483,37 @@ impl App {
             }
         }
     }
+    fn toggle_mic(&mut self) {
+        if self.smoke.is_some() {
+            return;
+        }
+        self.cfg.sound.mic = !self.cfg.sound.mic;
+        if let Some(engine) = &self.engine {
+            engine.update(self.cfg.sound.clone());
+        }
+        let on = self.cfg.sound.mic;
+        self.reply(bridge::Reply::Mic(on));
+        self.status = if on {
+            crate::language::tr("Микрофон включён", "Microphone on")
+        } else {
+            crate::language::tr("Микрофон выключен", "Microphone off")
+        }
+        .into();
+        if let Err(e) = self.cfg.save() {
+            self.status = e.to_string();
+        }
+        if !self.visible {
+            notify::show(
+                self.hwnd,
+                "Rewind",
+                &self.status,
+                false,
+                self.cfg.options.notify,
+            );
+        }
+    }
     fn pause(&mut self) {
         self.cfg.paused = !self.cfg.paused;
-        self.draft.paused = self.cfg.paused;
         self.status = if self.cfg.paused {
             crate::language::tr("История очищена", "History cleared").into()
         } else {
@@ -677,14 +706,16 @@ impl App {
                 }
                 batch.publish()
             };
-            let msg = match run() {
+            let result = run();
+            let saved = result.is_ok();
+            let msg = match result {
                 Ok(()) => tr_format!("Сохранено • {}", "Saved • {}", editor::stamp(end - start)),
                 Err(e) => {
                     journal::write("export failed");
                     e
                 }
             };
-            post(&c, &t, Event::Done(msg));
+            post(&c, &t, Event::Done(msg, saved));
         });
     }
     fn toggle(&mut self, ctx: &egui::Context) {
@@ -727,12 +758,14 @@ impl eframe::App for App {
             match event {
                 Event::Health(modes) => self.health(modes),
                 Event::Hot(id) => {
-                    if id == HotKey::new(Some(Modifiers::ALT), Code::Backslash).id() {
+                    if self.extra[3].is_some_and(|h| h.id() == id) {
                         self.toggle(ctx)
                     } else if self.extra[0].is_some_and(|h| h.id() == id) {
                         self.pause()
                     } else if self.extra[1].is_some_and(|h| h.id() == id) {
                         self.save(ctx, true)
+                    } else if self.extra[2].is_some_and(|h| h.id() == id) {
+                        self.toggle_mic();
                     }
                 }
                 Event::HideStartup => {
@@ -752,7 +785,27 @@ impl eframe::App for App {
                 Event::Pause => self.pause(),
                 Event::Quick => self.save(ctx, true),
                 Event::Exit => ctx.send_viewport_cmd(V::Close),
-                Event::Done(msg) => {
+                Event::OpenPreferences => self.open_preferences(),
+                Event::Preference(pid, r) => self.preference_request(pid, r),
+                Event::PreferencesClosed(pid) => {
+                    if self.preferences.as_ref().is_some_and(|b| b.id() == pid) {
+                        self.preferences = None;
+                        ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                    }
+                }
+                Event::Done(msg, saved) => {
+                    let feedback = if saved {
+                        msg.as_str()
+                    } else {
+                        crate::language::tr("Не удалось сохранить клип", "Could not save clip")
+                    };
+                    notify::show(
+                        self.hwnd,
+                        "Rewind",
+                        feedback,
+                        saved && self.cfg.options.chime,
+                        self.cfg.options.notify,
+                    );
                     self.busy = false;
                     self.status = msg
                 }
@@ -855,7 +908,6 @@ impl eframe::App for App {
                     assert!(self.rec.iter().all(Option::is_none));
                     assert!(self.frozen.iter().all(|c| c.0.is_empty()));
                     self.checked = true;
-                    self.settings = true;
                     self.mixing = false;
                     assert!(self.pinned.is_empty() && self.engine.is_none());
                 }
@@ -913,6 +965,9 @@ impl eframe::App for App {
 }
 fn main() -> eframe::Result {
     let arg = |flag: &str| std::env::args().any(|a| a == flag);
+    if arg("--preferences-child") {
+        return preferences::run();
+    }
     if arg("--enable-startup") || arg("--disable-startup") {
         if let Err(e) = startup::set(arg("--enable-startup")) {
             eprintln!("{e}");

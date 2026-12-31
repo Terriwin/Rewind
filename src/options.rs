@@ -13,6 +13,7 @@ pub struct Options {
     pub notify: bool,
     pub chime: bool,
     pub mic_key: String,
+    pub menu_key: String,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -25,6 +26,7 @@ impl Default for Options {
             notify: true,
             chime: false,
             mic_key: String::new(),
+            menu_key: "Alt+\\".into(),
         }
     }
 }

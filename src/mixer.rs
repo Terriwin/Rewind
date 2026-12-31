@@ -28,13 +28,11 @@ impl App {
                     .strong(),
             );
             ui.add_space(12.);
-            for (mode, label) in [
-                (Mode::Auto, crate::language::tr("Авто", "Auto")),
-                (Mode::Selected, crate::language::tr("Выборочно", "Selected")),
-                (Mode::Simple, crate::language::tr("Система", "System")),
-            ] {
-                ui.selectable_value(&mut sound.mode, mode, label);
-            }
+            ui.weak(match sound.mode {
+                Mode::Auto => crate::language::tr("Авто", "Auto"),
+                Mode::Selected => crate::language::tr("Выборочно", "Selected"),
+                Mode::Simple => crate::language::tr("Система", "System"),
+            });
         });
         ui.weak(match sound.mode{
  Mode::Simple=>crate::language::tr("Весь звук основного устройства одной дорожкой. Исключения приложений здесь не действуют.","One track from the default output. App exclusions do not apply in this mode."),
@@ -194,14 +192,6 @@ impl App {
             });
         ui.separator();
         ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut sound.mix,
-                crate::language::tr("Общий микс", "Full mix"),
-            );
-            ui.checkbox(
-                &mut sound.stems,
-                crate::language::tr("Отдельные дорожки", "Separate tracks"),
-            );
             if !sound.mix && !sound.stems || count == 0 {
                 ui.weak(crate::language::tr("Клип без звука", "Silent clip"));
             } else {
@@ -221,9 +211,12 @@ impl App {
             ));
         }
         if *sound != old {
-            self.draft.sound = sound.clone();
+            let mic = sound.mic;
             if let Some(e) = &self.engine {
                 e.update(sound.clone())
+            }
+            if mic != old.mic {
+                self.reply(crate::bridge::Reply::Mic(mic));
             }
             if self.smoke.is_none()
                 && let Err(e) = self.cfg.save()

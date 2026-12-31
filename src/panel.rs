@@ -92,24 +92,10 @@ impl App {
                             self.toggle(&ctx)
                         }
                         if ui
-                            .button(if self.settings {
-                                crate::language::tr("Назад", "Back")
-                            } else {
-                                crate::language::tr("Настройки", "Settings")
-                            })
+                            .button(crate::language::tr("Настройки", "Settings"))
                             .clicked()
                         {
-                            self.show_resources = false;
-                            self.editor.pause();
-                            self.mixing = false;
-                            self.settings = !self.settings;
-                            if self.settings {
-                                match startup::enabled() {
-                                    Ok(on) => self.startup_enabled = on,
-                                    Err(e) => self.status = e.to_string(),
-                                }
-                            }
-                            self.draft = self.cfg.clone()
+                            self.open_preferences();
                         }
                         if ui
                             .button(if self.mixing {
@@ -122,7 +108,6 @@ impl App {
                             self.show_resources = false;
                             self.editor.pause();
                             self.mixing = !self.mixing;
-                            self.settings = false;
                         }
                         if ui
                             .button(if self.cfg.paused {
@@ -145,8 +130,6 @@ impl App {
                     self.resources(ui, sample, ram)
                 } else if self.mixing {
                     self.mixer(ui)
-                } else if self.settings {
-                    self.options(ui)
                 } else if self.editor.open {
                     self.editor_ui(ui)
                 } else {
@@ -288,6 +271,9 @@ impl App {
                                 (180, crate::language::tr("3 мин", "3 min")),
                                 (300, crate::language::tr("5 мин", "5 min")),
                             ] {
+                                if secs > self.cfg.options.seconds {
+                                    continue;
+                                }
                                 if ui.button(label).clicked() {
                                     self.follow = false;
                                     self.tail = false;
@@ -295,6 +281,15 @@ impl App {
                                     self.start = n.saturating_sub(secs * 10);
                                     self.seek = Some(Instant::now())
                                 }
+                            }
+                            if self.cfg.options.seconds > 300
+                                && ui.button(crate::language::tr("Всё", "All")).clicked()
+                            {
+                                self.start = 0;
+                                self.end = n;
+                                self.follow = false;
+                                self.tail = false;
+                                self.seek = Some(Instant::now());
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -333,19 +328,18 @@ impl App {
                                 tr_format!("Аудио • ошибок {active}", "Audio • {active} errors"),
                             );
                         } else {
-                            ui.weak(if self.cfg.paused {
-                                crate::language::tr("Захват остановлен", "Capture stopped")
-                            } else if self.cfg.sound.mic {
-                                crate::language::tr(
-                                    "Микрофон вкл   /   Alt + \\",
-                                    "Mic on   /   Alt + \\",
-                                )
+                            if self.cfg.paused {
+                                ui.weak(crate::language::tr(
+                                    "Захват остановлен",
+                                    "Capture stopped",
+                                ));
                             } else {
-                                crate::language::tr(
-                                    "Микрофон выкл   /   Alt + \\",
-                                    "Mic off   /   Alt + \\",
-                                )
-                            });
+                                ui.weak(if self.cfg.sound.mic {
+                                    crate::language::tr("Микрофон вкл", "Mic on")
+                                } else {
+                                    crate::language::tr("Микрофон выкл", "Mic off")
+                                });
+                            }
                         }
                     } else {
                         ui.label(msg.chars().take(42).collect::<String>())
@@ -353,13 +347,20 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(crate::language::tr("Папка", "Folder")).clicked() {
-                            let _ = std::fs::create_dir_all(output());
+                            let _ = std::fs::create_dir_all(self.cfg.options.folder());
                             let _ = std::process::Command::new("explorer.exe")
-                                .arg(output())
+                                .arg(self.cfg.options.folder())
                                 .spawn();
                         }
-                        if ui.button(crate::language::tr("Выход", "Exit")).clicked() {
-                            ctx.send_viewport_cmd(V::Close)
+                        if ui
+                            .button(if self.cfg.sound.mic {
+                                crate::language::tr("Выкл. микр.", "Mute mic")
+                            } else {
+                                crate::language::tr("Вкл. микр.", "Unmute mic")
+                            })
+                            .clicked()
+                        {
+                            self.toggle_mic();
                         }
                     });
                 });
@@ -376,146 +377,5 @@ impl App {
             .min(after.saturating_sub(1));
         self.end = after.saturating_sub(before - self.end).max(self.start + 1);
         self.seek = Some(Instant::now())
-    }
-    fn options(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            use crate::language::tr;
-            ui.heading(tr("Запись экрана", "Capture"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let flag = self.startup_enabled;
-                let title = if flag {
-                    tr("Выключить автозапуск", "Disable startup")
-                } else {
-                    tr("Включить автозапуск", "Enable startup")
-                };
-                let help = tr(
-                    "Применяется сразу. При входе восстановится запись или пауза.",
-                    "Applies immediately. Rewind remembers whether recording was running or paused."
-                );
-                if ui.add_enabled(self.smoke.is_none(), Button::new(title)).on_hover_text(help).clicked(){
-                    match startup::set(!flag) {
-                        Ok(()) => {
-                            self.startup_enabled = !flag;
-                            self.status = if !flag {
-                                tr("Автозапуск включён", "Startup enabled").into()
-                            } else {
-                                tr("Автозапуск выключен", "Startup off").into()
-                            };
-                        }
-                        Err(e) => self.status = e.to_string(),
-                    }
-                }
-                ui.weak(if self.startup_enabled {
-                    tr("При входе в Windows — в трее", "Start in tray at sign-in")
-                } else {
-                    tr("Автозапуск выключен", "Startup off")
-                });
-            });
-        });
-        let d = &mut self.draft;
-        ui.horizontal(|ui| {
-            ui.label(crate::language::tr("Язык", "Language"));
-            ui.selectable_value(&mut d.english, false, "Русский");
-            ui.selectable_value(&mut d.english, true, "English");
-            ui.separator();
-            use crate::language::tr;
-            let mut share = self.overlay_capture == OverlayCapture::Shared;
-            if ui.checkbox(&mut share, tr("Показывать оверлей на демке", "Show overlay in screen shares"))
-                .on_hover_text(tr("Сразу и до перезапуска. Панель будет видна и в откатах. В Discord показывай весь экран.",
-                                  "Applies immediately until restart. The overlay may appear in replays too. Share the entire display in Discord."))
-                .changed() {
-                let mode = if share {OverlayCapture::Shared} else {OverlayCapture::Hidden};
-                match mode.apply(self.hwnd) {
-                    Ok(mode) => {
-                        self.overlay_capture = mode;
-                        self.status = if share {
-                            tr("Оверлей может попасть в откаты", "Overlay may appear in replays").into()
-                        } else {String::new()};
-                    }
-                    Err(e) => self.status = e.to_string(),
-                }
-            }
-        });
-        for i in self.layout.order {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enabled[i], &self.layout.names[i]);
-                for fps in [30, 60] {
-                    ui.selectable_value(&mut d.fps[i], fps, format!("{fps} fps"));
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            ui.label(crate::language::tr("Качество NVENC", "NVENC quality"));
-            ui.add(Slider::new(&mut d.qp, 16..=32).text("QP"));
-            ui.separator();
-            ui.label(crate::language::tr("Буфер","Buffer"));
-            ui.add(egui::DragValue::new(&mut d.memory_mib).speed(32).range(512..=16384).suffix(crate::language::tr(" МиБ"," MiB"))).on_hover_text(crate::language::tr(
-                "Общий лимит видео и звука. При заполнении старые фрагменты удаляются. Память FFmpeg и открытого клипа учитывается отдельно.",
-                "Shared live video and audio budget. Oldest segments expire first. FFmpeg and pinned clips use additional memory."
-            ));
-        });
-        ui.horizontal(|ui| {
-            ui.label(crate::language::tr("Быстрый откат", "Quick save"));
-            for i in self.layout.order {
-                ui.selectable_value(&mut d.quick, i, &self.layout.names[i]);
-            }
-            ui.selectable_value(
-                &mut d.quick,
-                2,
-                crate::language::tr("Оба файла", "Two files"),
-            );
-            ui.selectable_value(&mut d.quick, 3, "32:9");
-        });
-        ui.separator();
-        ui.label(crate::language::tr(
-            "Глобальные клавиши    /    Например, Alt+F8 или F10",
-            "Global shortcuts    /    Example: Alt+F8 or F10",
-        ));
-        for (i, s) in [
-            crate::language::tr("Пауза и очистка", "Pause and clear"),
-            crate::language::tr("Быстрый откат", "Quick save"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            ui.horizontal(|ui| {
-                ui.add_sized([150., 28.], egui::Label::new(*s));
-                ui.text_edit_singleline(&mut d.binds[i]);
-            });
-        }
-        ui.weak(crate::language::tr(
-            "Ниже QP — выше качество. Изменение экрана, FPS или QP очистит историю.",
-            "Lower QP improves quality. Changing screens, FPS or QP clears history.",
-        ));
-        if action(ui, crate::language::tr("Применить", "Apply")) && self.smoke.is_none() {
-            if !d.enabled.contains(&true)
-                || (d.quick < 2 && !d.enabled[d.quick])
-                || (d.quick >= 2 && !d.enabled.iter().all(|b| *b))
-            {
-                self.status = crate::language::tr(
-                    "Проверь экраны для быстрого отката",
-                    "Check the screens selected for quick save",
-                )
-                .into();
-                return;
-            }
-            let restart =
-                d.enabled != self.cfg.enabled || d.fps != self.cfg.fps || d.qp != self.cfg.qp;
-            if let Err(e) = d.save() {
-                self.status = e.to_string();
-                return;
-            }
-            let changed = self.cfg.english != d.english;
-            self.cfg = d.clone();
-            if changed {
-                self.translate();
-            }
-            self.status = crate::language::tr("Настройки сохранены", "Settings saved").into();
-            self.bind();
-            if restart {
-                self.restart()
-            }
-            self.settings = false;
-        }
     }
 }

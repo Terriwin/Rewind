@@ -1,0 +1,278 @@
+//! The preferences process owns its window only. The recorder owns hotkeys,
+// settings persistence and all capture state. IPC uses inherited pipes.
+use crate::{App, Event, OverlayCapture, Settings, language::tr};
+use eframe::egui;
+use global_hotkey::hotkey::HotKey;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Sender},
+    thread,
+};
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Apply(Box<Settings>, bool),
+    Share(bool),
+    Startup(bool),
+}
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    State(Box<Settings>, bool, bool),
+    Mic(bool),
+    Focus,
+    Shared(bool),
+    Startup(bool),
+    Error(String),
+}
+pub fn send(mut out: impl Write, value: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+pub struct Bridge {
+    child: Child,
+    tx: Sender<Reply>,
+}
+impl Bridge {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+    fn open(ctx: egui::Context, tx: Sender<Event>) -> io::Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--preferences-child")
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (writer, rx) = mpsc::channel::<Reply>();
+        thread::spawn(move || {
+            for message in rx {
+                if send(&mut input, &message).is_err() {
+                    break;
+                }
+            }
+        });
+        let pid = child.id();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Ok(request) = serde_json::from_str::<Request>(&line) {
+                    crate::post(&ctx, &tx, Event::Preference(pid, request));
+                }
+            }
+            crate::post(&ctx, &tx, Event::PreferencesClosed(pid));
+        });
+        Ok(Self { child, tx: writer })
+    }
+}
+impl Settings {
+    pub fn keys(&self) -> [&str; 4] {
+        [
+            &self.binds[0],
+            &self.binds[1],
+            &self.options.mic_key,
+            &self.options.menu_key,
+        ]
+    }
+    pub fn checked_keys(&self) -> Result<Vec<Option<HotKey>>, String> {
+        let mut keys = vec![];
+        for (i, key) in self.keys().iter().enumerate() {
+            if i != 3 && key.trim().is_empty() {
+                keys.push(None);
+                continue;
+            }
+            let h = key
+                .trim()
+                .parse::<HotKey>()
+                .map_err(|_| tr_format!("Проверь сочетание «{key}»", "Check shortcut “{key}”"))?;
+            if keys.contains(&Some(h)) {
+                return Err(tr(
+                    "Сочетания не должны повторяться",
+                    "Shortcuts must be unique",
+                )
+                .into());
+            }
+            keys.push(Some(h));
+        }
+        Ok(keys)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        self.options.validate()?;
+        self.checked_keys()?;
+        if self.quick > 3
+            || (self.quick < 2 && !self.enabled[self.quick])
+            || (self.quick >= 2 && self.enabled.contains(&false))
+        {
+            return Err(tr(
+                "Для быстрого отката нужен включённый экран",
+                "Quick save needs enabled displays",
+            )
+            .into());
+        }
+        if !(512..=16384).contains(&self.memory_mib)
+            || !(16..=32).contains(&self.qp)
+            || !self.fps.iter().all(|f| [30, 60].contains(f))
+        {
+            return Err(tr("Проверь параметры захвата", "Check capture settings").into());
+        }
+        Ok(())
+    }
+    pub fn changes_video(&self, other: &Self) -> bool {
+        self.enabled != other.enabled
+            || self.fps != other.fps
+            || self.options.cbr != other.options.cbr
+            || if self.options.cbr {
+                self.options.mbps != other.options.mbps
+            } else {
+                self.qp != other.qp
+            }
+    }
+}
+impl App {
+    pub fn reply(&self, r: Reply) {
+        if let Some(window) = &self.preferences {
+            let _ = window.tx.send(r);
+        }
+    }
+    fn current(&self) -> Reply {
+        Reply::State(
+            Box::new(self.cfg.clone()),
+            self.startup_enabled,
+            self.overlay_capture == OverlayCapture::Shared,
+        )
+    }
+    pub fn open_preferences(&mut self) {
+        if self.smoke.is_some() {
+            return;
+        }
+        self.editor.pause();
+        if self.visible {
+            self.context
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+        }
+        if let Some(window) = self.preferences.as_mut()
+            && matches!(window.child.try_wait(), Ok(None))
+        {
+            self.reply(Reply::Focus);
+            return;
+        }
+        match Bridge::open(self.context.clone(), self.tx.clone()) {
+            Ok(window) => {
+                self.preferences = Some(window);
+                self.startup_enabled = crate::startup::enabled().unwrap_or(false);
+                self.reply(self.current());
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+    }
+    pub fn preference_request(&mut self, pid: u32, req: Request) {
+        if self
+            .preferences
+            .as_ref()
+            .is_none_or(|b| b.child.id() != pid)
+        {
+            return;
+        }
+        let reply = match req {
+            Request::Share(shared) => {
+                let mode = if shared {
+                    OverlayCapture::Shared
+                } else {
+                    OverlayCapture::Hidden
+                };
+                match mode.apply(self.hwnd) {
+                    Ok(mode) => {
+                        self.overlay_capture = mode;
+                        Reply::Shared(shared)
+                    }
+                    Err(e) => Reply::Error(e.to_string()),
+                }
+            }
+            Request::Startup(on) => match crate::startup::set(on) {
+                Ok(()) => {
+                    self.startup_enabled = on;
+                    Reply::Startup(on)
+                }
+                Err(e) => Reply::Error(e.to_string()),
+            },
+            Request::Apply(cfg, reset) => match self.apply_preferences(*cfg, reset) {
+                Ok(()) => self.current(),
+                Err(e) => Reply::Error(e),
+            },
+        };
+        self.reply(reply);
+    }
+    fn apply_preferences(&mut self, mut next: Settings, reset: bool) -> Result<(), String> {
+        next.paused = self.cfg.paused;
+        if !reset {
+            next.sound.allowed.clone_from(&self.cfg.sound.allowed);
+            next.sound.excluded.clone_from(&self.cfg.sound.excluded);
+        }
+        next.validate()?;
+        std::fs::create_dir_all(next.options.folder()).map_err(|e| e.to_string())?;
+        let proposed = next.checked_keys()?;
+        // Reserve only new keys first. The old registration survives a failed save.
+        let mut added = Vec::new();
+        for key in proposed.iter().flatten() {
+            if self.extra.contains(&Some(*key)) {
+                continue;
+            }
+            if self.keys.register(*key).is_err() {
+                for k in added {
+                    let _ = self.keys.unregister(k);
+                }
+                return Err(tr(
+                    "Сочетание занято другим приложением",
+                    "Shortcut in use by another application",
+                )
+                .into());
+            }
+            added.push(*key);
+        }
+        if let Err(e) = next.save() {
+            for k in added {
+                let _ = self.keys.unregister(k);
+            }
+            return Err(e.to_string());
+        }
+        for k in self.extra.iter().flatten() {
+            if !proposed.contains(&Some(*k)) {
+                let _ = self.keys.unregister(*k);
+            }
+        }
+        self.extra = proposed;
+        let restart = next.changes_video(&self.cfg);
+        let audio = next.sound != self.cfg.sound;
+        self.cfg = next;
+        self.translate();
+        if restart {
+            self.restart();
+        } else if audio && let Some(e) = &self.engine {
+            e.update(self.cfg.sound.clone());
+        }
+        self.status = tr("Настройки сохранены", "Settings saved").into();
+        Ok(())
+    }
+}
+#[test]
+fn validate_preferences() {
+    let mut s = Settings::default();
+    s.validate().unwrap();
+    let old = s.clone();
+    s.options.seconds = 60;
+    s.options.mic_key = "Alt+F9".into();
+    assert!(!s.changes_video(&old));
+    s.binds[0] = "alt+f9".into();
+    assert!(s.validate().is_err());
+    s.binds[0] = String::new();
+    s.options.cbr = true;
+    assert!(s.changes_video(&old));
+    s.options.seconds = 1201;
+    assert!(s.validate().is_err());
+}
