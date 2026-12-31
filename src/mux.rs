@@ -386,7 +386,7 @@ mod tests {
         drop(audio);
         assert!(!tracks.is_empty(), "No audible source to test");
         let bytes = encode(clip, None, &tracks, true, true, Edit::default()).unwrap();
-        let mut probe = std::process::Command::new("ffprobe")
+        let mut probe = capture::probe()
             .args([
                 "-v",
                 "error",
@@ -452,7 +452,7 @@ mod tests {
         }
         let path = format!("target/mux-{}.mp4", std::process::id());
         export(clip.clone(), &path, &tracks, true, true, Edit::default()).unwrap();
-        let out = std::process::Command::new("ffprobe")
+        let out = capture::probe()
             .args([
                 "-v",
                 "error",
@@ -501,8 +501,9 @@ mod tests {
             (false, true, "Game"),
             (false, false, ""),
         ] {
+            let path = format!("target/mux-{}-{mix}-{stems}.mp4", std::process::id());
             export(clip.clone(), &path, &tracks, mix, stems, Edit::default()).unwrap();
-            let out = std::process::Command::new("ffprobe")
+            let out = capture::probe()
                 .args([
                     "-v",
                     "error",
@@ -516,7 +517,12 @@ mod tests {
                 ])
                 .output()
                 .unwrap();
-            assert!(out.status.success());
+            assert!(
+                out.status.success(),
+                "{path} {:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), labels);
             std::fs::remove_file(&path).unwrap();
         }
@@ -555,7 +561,7 @@ fn panorama() {
             },
         )
         .unwrap();
-        let out = std::process::Command::new("ffprobe")
+        let out = capture::probe()
             .args([
                 "-v",
                 "error",
@@ -608,7 +614,7 @@ fn live_panorama() {
     )
     .unwrap();
     drop((left, right, sound));
-    let mut probe = std::process::Command::new("ffprobe")
+    let mut probe = capture::probe()
         .args([
             "-v",
             "error",

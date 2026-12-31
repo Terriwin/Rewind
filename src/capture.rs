@@ -7,6 +7,12 @@ use std::{
     thread,
     time::Instant,
 };
+#[cfg(test)]
+pub fn probe() -> Command {
+    let mut command = Command::new("ffprobe");
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW, just like FFmpeg
+    command
+}
 pub fn ff() -> Command {
     let ffmpeg = std::env::current_exe()
         .ok()
@@ -272,7 +278,7 @@ mod tests {
         assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
         let path = format!("target/test-{}.mp4", std::process::id());
         export(clip.last(2), &path).unwrap();
-        let output = Command::new("ffprobe")
+        let output = probe()
             .args([
                 "-v",
                 "error",
