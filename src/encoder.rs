@@ -140,7 +140,16 @@ pub fn adapters() -> Vec<Option<Backend>> {
     }
     list
 }
-pub fn routes(manual: Option<Backend>, devices: &[Option<Backend>]) -> Vec<Route> {
+pub fn for_adapter(manual: Option<Backend>, adapter: u32) -> Vec<Route> {
+    let mut list = adapters();
+    if (adapter as usize) < list.len() {
+        list.swap(0, adapter as usize);
+    } else {
+        list.insert(0, None);
+    }
+    routes(manual, &list)
+}
+fn routes(manual: Option<Backend>, devices: &[Option<Backend>]) -> Vec<Route> {
     let primary = devices.first().copied().flatten();
     let mut candidates = Vec::new();
     for &b in devices.iter().flatten() {

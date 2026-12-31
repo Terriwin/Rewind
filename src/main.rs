@@ -9,6 +9,7 @@ mod compat;
 mod display;
 mod editor;
 mod encoder;
+mod hardware_check;
 mod health;
 mod journal;
 mod metrics;
@@ -223,7 +224,6 @@ fn independent_quick_save() {
 }
 struct App {
     watches: [health::Watch; 2],
-    routes: Vec<encoder::Route>,
     sleep_ticks: u64,
     monitoring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     benchmark: bool,
@@ -412,7 +412,6 @@ impl App {
         }
         let mut a = Self {
             watches: Default::default(),
-            routes: vec![],
             sleep_ticks: health::sleep_ticks(),
             monitoring,
             benchmark,
@@ -512,7 +511,6 @@ impl App {
         self.rec = Default::default();
         self.engine = None;
         self.watches = Default::default();
-        self.routes = encoder::routes(self.cfg.options.backend, &encoder::adapters());
         self.sleep_ticks = health::sleep_ticks();
         if self.smoke.is_none() {
             self.monitoring
@@ -1028,6 +1026,9 @@ impl eframe::App for App {
 }
 fn main() -> eframe::Result {
     let arg = |flag: &str| std::env::args().any(|a| a == flag);
+    if arg("--check-encoders") {
+        std::process::exit(hardware_check::run());
+    }
     if arg("--preferences-child") {
         return preferences::run();
     }

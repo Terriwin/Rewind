@@ -176,7 +176,7 @@ pub fn export(
 ) -> Result<(), String> {
     encode(clip, Some(path), tracks, mix, stems, edit).map(|_| ())
 }
-fn encode(
+pub(crate) fn encode(
     clip: Clip,
     path: Option<&str>,
     tracks: &Snapshot,

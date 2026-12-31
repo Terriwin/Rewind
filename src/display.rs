@@ -1,5 +1,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
+    pub adapter: u32,
+    pub output: u32,
     pub device: [u16; 32],
     pub rect: [i32; 4],
     pub hz: u32,
@@ -23,50 +25,63 @@ pub fn modes() -> [Option<Mode>; 2] {
 pub fn try_modes() -> windows::core::Result<[Option<Mode>; 2]> {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     unsafe {
-        let a = CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?;
-        let query = |i| -> windows::core::Result<Option<Mode>> {
-            use windows::{
-                Win32::Graphics::Dxgi::{Common::*, IDXGIOutput6},
-                core::Interface,
-            };
-            let output = match a.EnumOutputs(i) {
-                Ok(o) => o,
-                Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND => {
-                    return Ok(None);
-                }
+        use windows::{
+            Win32::Graphics::Dxgi::{Common::*, DXGI_ERROR_NOT_FOUND, IDXGIOutput6},
+            core::Interface,
+        };
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>()?;
+        let mut found = [None; 2];
+        let mut next = 0;
+        for adapter in 0..32 {
+            let a = match factory.EnumAdapters1(adapter) {
+                Ok(a) => a,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
                 Err(e) => return Err(e),
             };
-            let d = output.GetDesc()?;
-            if !d.AttachedToDesktop.as_bool() {
-                return Ok(None);
+            for i in 0..32 {
+                let output = match a.EnumOutputs(i) {
+                    Ok(o) => o,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e),
+                };
+                let d = output.GetDesc()?;
+                if !d.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let r = d.DesktopCoordinates;
+                let mut dm = DEVMODEW {
+                    dmSize: size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                let ok = EnumDisplaySettingsW(
+                    windows::core::PCWSTR(d.DeviceName.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                );
+                found[next] = Some(Mode {
+                    adapter,
+                    output: i,
+                    device: d.DeviceName,
+                    rect: [r.left, r.top, r.right, r.bottom],
+                    hz: if ok.as_bool() {
+                        dm.dmDisplayFrequency
+                    } else {
+                        0
+                    },
+                    rotation: d.Rotation.0,
+                    hdr: output
+                        .cast::<IDXGIOutput6>()
+                        .and_then(|o| o.GetDesc1())
+                        .ok()
+                        .map(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+                });
+                next += 1;
+                if next == found.len() {
+                    return Ok(found);
+                }
             }
-            let r = d.DesktopCoordinates;
-            let mut dm = DEVMODEW {
-                dmSize: size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            let ok = EnumDisplaySettingsW(
-                windows::core::PCWSTR(d.DeviceName.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut dm,
-            );
-            Ok(Some(Mode {
-                device: d.DeviceName,
-                rect: [r.left, r.top, r.right, r.bottom],
-                hz: if ok.as_bool() {
-                    dm.dmDisplayFrequency
-                } else {
-                    0
-                },
-                rotation: d.Rotation.0,
-                hdr: output
-                    .cast::<IDXGIOutput6>()
-                    .and_then(|o| o.GetDesc1())
-                    .ok()
-                    .map(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
-            }))
-        };
-        Ok([query(0)?, query(1)?])
+        }
+        Ok(found)
     }
 }
 #[test]
@@ -160,6 +175,8 @@ fn topology() {
             hz: 60,
             rotation: 0,
             device: [0; 32],
+            adapter: 0,
+            output: 0,
             hdr: None,
         })
     };

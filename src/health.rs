@@ -252,10 +252,7 @@ impl crate::App {
         if self.cfg.paused || self.smoke.is_some() {
             return;
         }
-        if wake || self.live_layout.modes != modes {
-            self.routes =
-                crate::encoder::routes(self.cfg.options.backend, &crate::encoder::adapters());
-        }
+
         if self.live_layout.modes != modes {
             self.live_layout = crate::display::layout(modes);
             if self.available == 0 {
@@ -277,11 +274,26 @@ impl crate::App {
             }
             let fps = self.cfg.fps[i];
             let qp = self.cfg.qp;
-            let route = self.routes[self.watches[i].route_index % self.routes.len()];
+            let route_index = if self.watches[i]
+                .mode
+                .zip(mode)
+                .is_some_and(|(a, b)| a.same_signal(b))
+            {
+                self.watches[i].route_index
+            } else {
+                0
+            };
             if let Some(event) =
                 self.watches[i].tick(&mut self.rec[i], mode, Instant::now(), || {
+                    let mode = mode.ok_or("Missing display")?;
+                    let routes =
+                        crate::encoder::for_adapter(self.cfg.options.backend, mode.adapter);
+                    let route = routes[route_index % routes.len()];
                     Recorder::routed(
-                        crate::capture::Source::Desktop(i),
+                        crate::capture::Source::Desktop {
+                            adapter: mode.adapter,
+                            output: mode.output,
+                        },
                         fps,
                         qp,
                         self.cfg.options.cbr.then_some(self.cfg.options.mbps[i]),
@@ -318,6 +330,8 @@ mod tests {
             rect: [0, 0, 1920, 1080],
             hz,
             rotation: 0,
+            adapter: 0,
+            output: 0,
             hdr: None,
         }
     }

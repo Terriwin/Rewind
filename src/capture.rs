@@ -3,7 +3,7 @@ use crate::{
     encoder::{Backend, Route},
 };
 pub enum Source {
-    Desktop(usize),
+    Desktop { adapter: u32, output: u32 },
     Synthetic,
     SoftwareTest,
 }
@@ -110,9 +110,17 @@ impl Recorder {
         } else if synthetic {
             Source::Synthetic
         } else {
-            Source::Desktop(index)
+            let mode = crate::display::modes()[index].ok_or("Missing display")?;
+            Source::Desktop {
+                adapter: mode.adapter,
+                output: mode.output,
+            }
         };
-        let route = crate::encoder::routes(None, &crate::encoder::adapters())[0];
+        let adapter = match source {
+            Source::Desktop { adapter, .. } => adapter,
+            _ => 0,
+        };
+        let route = crate::encoder::for_adapter(None, adapter)[0];
         Self::routed(source, fps, qp, mbps, codec, route)
     }
     pub fn routed(
@@ -124,25 +132,38 @@ impl Recorder {
         route: Route,
     ) -> Result<Self, String> {
         let mut c = ff();
-        let input = match source {
-            Source::Desktop(index) => format!("ddagrab=output_idx={index}:framerate={fps}"),
-            _ => {
-                c.arg("-re");
-                format!("testsrc2=size=480x270:rate={fps}")
+        c.args(["-nostats", "-stats_period", "1", "-progress", "pipe:2"]);
+        match source {
+            Source::Desktop { adapter, output } => {
+                let transfer = if route.download {
+                    ",hwdownload,format=bgra,format=nv12"
+                } else {
+                    ""
+                };
+                let graph =
+                    format!("ddagrab=output_idx={output}:framerate={fps}{transfer}[screen]");
+                c.args([
+                    "-init_hw_device",
+                    &format!("d3d11va=dx:{adapter}"),
+                    "-filter_hw_device",
+                    "dx",
+                    "-filter_complex",
+                    &graph,
+                    "-map",
+                    "[screen]",
+                ]);
             }
-        };
-        c.args([
-            "-nostats",
-            "-stats_period",
-            "1",
-            "-progress",
-            "pipe:2",
-            "-f",
-            "lavfi",
-            "-i",
-            &input,
-            "-an",
-        ]);
+            _ => {
+                c.args([
+                    "-re",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size=480x270:rate={fps}"),
+                ]);
+            }
+        }
+        c.arg("-an");
         if matches!(source, Source::SoftwareTest) {
             c.args([
                 "-c:v",
@@ -157,9 +178,7 @@ impl Recorder {
                 "1",
             ]);
         } else {
-            if matches!(source, Source::Desktop(_)) && route.download {
-                c.args(["-vf", "hwdownload,format=bgra,format=nv12"]);
-            } else if matches!(source, Source::Synthetic) {
+            if matches!(source, Source::Synthetic) {
                 c.args(["-pix_fmt", "nv12"]);
             }
             c.args(route.backend.args(codec, qp, mbps, true));
@@ -492,6 +511,8 @@ pub fn available(backend: Backend, codec: Codec, mbps: Option<u32>) -> bool {
             "lavfi",
             "-i",
             "color=size=640x360:rate=30",
+            "-abort_on",
+            "empty_output",
             "-frames:v",
             "2",
             "-pix_fmt",
@@ -606,4 +627,40 @@ fn mixed_aspect_and_fps() {
         assert_eq!(pixel(480, 4), [0; 3]);
         assert!(pixel(480, 90)[2] > 240);
     }
+}
+
+#[test]
+#[ignore = "Inspect FFmpeg hardware runtime support for all vendors, no desktop"]
+fn encoder_matrix() {
+    let devices = crate::encoder::adapters();
+    println!("DXGI: {devices:?}");
+    for b in Backend::ALL {
+        for codec in Codec::ALL {
+            let quality = available(b, codec, None);
+            let rate = available(b, codec, Some(12));
+            println!("{b:?} {codec:?}: quality={quality}, CBR={rate}");
+        }
+    }
+}
+#[test]
+#[ignore = "One live DXGI stream via NV12 in RAM, no audio or file"]
+fn nv12_bridge() {
+    let mut route = crate::encoder::for_adapter(None, 0)[0];
+    route.download = true;
+    let rec = Recorder::routed(
+        Source::Desktop {
+            adapter: 0,
+            output: 0,
+        },
+        30,
+        21,
+        Some(12),
+        Codec::H264,
+        route,
+    )
+    .unwrap();
+    thread::sleep(std::time::Duration::from_millis(3300));
+    let clip = rec.clip();
+    assert!(clip.0.len() >= 2, "{}", rec.error.lock().unwrap());
+    assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
 }
