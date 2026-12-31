@@ -179,3 +179,35 @@ fn fixed_workload_soak() {
     drop(rings);
     println!("Private bytes after release={}", usage(pid).0);
 }
+
+#[test]
+#[ignore = "Repeated start/stop of two synthetic video sources. No desktop or audio capture."]
+fn restart_soak() {
+    use std::sync::Arc;
+    let pid = std::process::id();
+    let mut baseline = None;
+    for cycle in 1..=20 {
+        let rec = [0, 1].map(|i| Recorder::start(i, 30, 21, true).unwrap());
+        let refs = rec.each_ref().map(|r| {
+            (
+                Arc::downgrade(&r.ring),
+                Arc::downgrade(&r.stats),
+                Arc::downgrade(&r.error),
+            )
+        });
+        let start = Instant::now();
+        while rec.iter().any(|r| r.ring.lock().unwrap().stats().0 == 0) {
+            assert!(start.elapsed() < Duration::from_secs(8), "Capture stalled");
+            thread::sleep(Duration::from_millis(40));
+        }
+        drop(rec);
+        for (ring, stats, error) in refs {
+            assert!(ring.upgrade().is_none());
+            assert!(stats.upgrade().is_none());
+            assert!(error.upgrade().is_none());
+        }
+        let (bytes, handles) = usage(pid);
+        println!("cycle {cycle}: {handles} handles, {bytes} private bytes");
+        assert!(handles <= *baseline.get_or_insert(handles) + 4);
+    }
+}

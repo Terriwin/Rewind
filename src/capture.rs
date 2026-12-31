@@ -65,6 +65,7 @@ pub struct Recorder {
     child: Child,
     pub ring: Arc<Mutex<Ring>>,
     reader: Option<thread::JoinHandle<()>>,
+    progress_reader: Option<thread::JoinHandle<()>>,
     pub error: Arc<Mutex<String>>,
 }
 impl Recorder {
@@ -151,7 +152,7 @@ impl Recorder {
         let fault = error.clone();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let feed = stats.clone();
-        thread::spawn(move || progress(stderr, feed, fault));
+        let progress_reader = thread::spawn(move || progress(stderr, feed, fault));
         let fault = error.clone();
         let reader = thread::spawn(move || {
             if let Err(e) = drain_transport(&mut stream, &shared) {
@@ -167,6 +168,7 @@ impl Recorder {
             child,
             ring,
             reader: Some(reader),
+            progress_reader: Some(progress_reader),
             error,
         })
     }
@@ -204,6 +206,9 @@ impl Drop for Recorder {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(t) = self.reader.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.progress_reader.take() {
             let _ = t.join();
         }
     }
