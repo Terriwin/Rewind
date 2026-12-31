@@ -9,11 +9,15 @@ New-Item -ItemType Directory -Force $stage,$release | Out-Null
 $version = [regex]::Match((Get-Content (Join-Path $root 'Cargo.toml') -Raw),'(?m)^version\s*=\s*"([0-9.]+)"').Groups[1].Value
 if (-not $version) {throw 'Missing package version'}
 $package = Join-Path $release "Rewind-$version-x64.msi"
+if ((Get-FileHash -LiteralPath $FFmpeg).Hash -ne '3AB4A9C404504EBFF6662D6A48661DB952F88EE7FB7D5949A711CAD7A763B2CF') {
+    throw 'Expected FFmpeg 9.1 full Gyan x64. Review hash, licensing and codec support before updating.'
+}
 $files = [ordered]@{
     RewindExe = @('Rewind.exe',(Join-Path $root 'target\release\rewind.exe'))
     FFmpegExe = @('ffmpeg.exe',$FFmpeg)
     License = @('LICENSE.txt',(Join-Path (Split-Path (Split-Path $FFmpeg)) 'LICENSE'))
-    Readme = @('README.md',(Join-Path $root 'README.md'))
+    Readme = @('FFmpeg.txt',(Join-Path (Split-Path (Split-Path $FFmpeg)) 'README.txt'))
+    Guide = @('START.txt',(Join-Path $PSScriptRoot 'START.txt'))
     Notice = @('NOTICE.txt',(Join-Path $PSScriptRoot 'NOTICE.txt'))
 }
 $archive = Join-Path $stage 'payload.cab'
@@ -22,6 +26,8 @@ if (!$ReuseCab) {
     try {
         cargo build --release --locked --offline
         if ($LASTEXITCODE) {throw 'Release build failed'}
+        cargo build --profile portable --features portable --locked --offline
+        if ($LASTEXITCODE) {throw 'Portable build failed'}
     } finally {Pop-Location}
     if (!((& $FFmpeg -hide_banner -encoders 2>&1) -match 'h264_nvenc')) {throw 'FFmpeg needs h264_nvenc'}
     if (!((& $FFmpeg -hide_banner -filters 2>&1) -match 'ddagrab')) {throw 'FFmpeg needs ddagrab'}
@@ -64,7 +70,7 @@ function Add-MsiTable([string]$Name,[string]$Columns,[string]$Keys,[string[]]$Ro
     foreach($row in $Rows){
         $cells=$row.Split('~')
         if($cells.Count -ne $fields.Count){throw "$Name columns incorrect in $row"}
-        $lines+=($cells -join [char]9)
+        $lines+=($cells -join [char]9).Replace('@@','~')
     }
     [IO.File]::WriteAllLines((Join-Path $stage "$Name.idt"),[string[]]$lines,[Text.Encoding]::GetEncoding(1251))
     try {Invoke-MsiMethod $db Import @($stage,"$Name.idt")}catch{throw "$Name import failed. $_"}
@@ -83,13 +89,14 @@ Invoke-MsiMethod $summary Persist
 # Keep the upgrade code and component IDs across releases. Allocate a product ID per version.
 $upgrade='{0CC8DE02-761A-4164-9281-56A6F10B5E4D}'
 $product = switch ($version) {
+    '0.10.2' {'{47C43300-F2DC-4FB8-AEFA-23B3159BE0A2}'}
     '0.6.0' {'{18533143-F45C-48F2-8432-2272CE67A906}'}
     default {throw 'Allocate a new MSI ProductCode for this version'}
 }
 Add-MsiTable Property 'Property:s72 Value:l0' Property @(
     "ProductCode~$product","UpgradeCode~$upgrade",'ProductName~Rewind',"ProductVersion~$version",
     'ProductLanguage~1049','Manufacturer~Rewind','ARPNOMODIFY~1','ARPNOREPAIR~1',
-    'SecureCustomProperties~OLDERREWIND;NEWERREWIND','DefaultUIFont~Normal'
+    'SecureCustomProperties~OLDERREWIND;NEWERREWIND;APPDIR;ADD_TO_PATH','DefaultUIFont~Normal'
 )
 Add-MsiTable Directory 'Directory:s72 Directory_Parent:S72 DefaultDir:l255' Directory @(
     'TARGETDIR~~SourceDir','LocalAppDataFolder~TARGETDIR~.','Programs~LocalAppDataFolder~Programs',
@@ -99,10 +106,14 @@ Add-MsiTable Feature 'Feature:s38 Feature_Parent:S38 Title:L64 Description:L255 
 Add-MsiTable Component 'Component:s72 ComponentId:S38 Directory_:s72 Attributes:i2 Condition:S255 KeyPath:S72' Component @(
     'App~{C4D71CD2-69AE-4318-8ABB-9792AC5E974A}~APPDIR~256~~RewindExe',
     'Codec~{F58C95E4-51A5-49D8-8BB5-60A008D37E18}~APPDIR~256~~FFmpegExe',
+    'UserPath~{535A72B5-FF4A-4C5A-ACD6-464D41C45951}~APPDIR~260~ADD_TO_PATH=1~PathFlag',
     'Menu~{63C65FF4-9575-4A69-A113-33C343D6C8F6}~APPDIR~260~~InstalledPath'
 )
-Add-MsiTable FeatureComponents 'Feature_:s38 Component_:s72' 'Feature_ Component_' @('Main~App','Main~Codec','Main~Menu')
-Add-MsiTable Registry 'Registry:s72 Root:i2 Key:l255 Name:L255 Value:L0 Component_:s72' Registry @('InstalledPath~1~Software\Rewind~InstallPath~[APPDIR]~Menu')
+Add-MsiTable FeatureComponents 'Feature_:s38 Component_:s72' 'Feature_ Component_' @('Main~App','Main~Codec','Main~Menu','Main~UserPath')
+Add-MsiTable Registry 'Registry:s72 Root:i2 Key:l255 Name:L255 Value:L0 Component_:s72' Registry @('PathFlag~1~Software\Rewind~UserPath~[APPDIR]~UserPath','InstalledPath~1~Software\Rewind~InstallPath~[APPDIR]~Menu')
+# @@ encodes the literal tilde in the IDT row delimiter format.
+Add-MsiTable Environment 'Environment:s72 Name:l255 Value:L0 Component_:s72' Environment @('UserBin~=-Path~[@@];[APPDIR]~UserPath')
+Add-MsiTable CheckBox 'Property:s72 Value:L64' Property @('ADD_TO_PATH~1')
 Add-MsiTable Shortcut 'Shortcut:s72 Directory_:s72 Name:l128 Component_:s72 Target:s72 Arguments:S255 Description:L255 Hotkey:I2 Icon_:S72 IconIndex:I2 ShowCmd:I2 WkDir:S72' Shortcut @(
     'RewindMenu~ProgramMenuFolder~Rewind~Menu~[#RewindExe]~~Rewind~~~~1~APPDIR'
 )
@@ -127,9 +138,9 @@ $common=@('FindRelatedProducts~~25','LaunchConditions~~100','ValidateProductID~~
 Add-MsiTable InstallExecuteSequence 'Action:s72 Condition:S255 Sequence:I2' Action ($common+@(
     'InstallValidate~~1400','InstallInitialize~~1500','RemoveExistingProducts~OLDERREWIND~1501',
     'ProcessComponents~~1600','UnpublishFeatures~~1800','RemoveRegistryValues~~2600',
-    'RemoveShortcuts~~3200','RemoveFiles~~3500','RemoveFolders~~3600','CreateFolders~~3700',
+    'RemoveEnvironmentStrings~~3300','RemoveShortcuts~~3200','RemoveFiles~~3500','RemoveFolders~~3600','CreateFolders~~3700',
     'InstallFiles~~4000','CreateShortcuts~~4500','WriteRegistryValues~~5000',
-    'RegisterUser~~6000','RegisterProduct~~6100','PublishFeatures~~6300','PublishProduct~~6400','InstallFinalize~~6600'
+    'WriteEnvironmentStrings~~5200','RegisterUser~~6000','RegisterProduct~~6100','PublishFeatures~~6300','PublishProduct~~6400','InstallFinalize~~6600'
 ))
 Add-MsiTable AdminExecuteSequence 'Action:s72 Condition:S255 Sequence:I2' Action @(
     'CostInitialize~~800','FileCost~~900','CostFinalize~~1000','InstallValidate~~1400','InstallInitialize~~1500','InstallAdminPackage~~3900','InstallFiles~~4000','InstallFinalize~~6600'
@@ -141,7 +152,8 @@ Add-MsiTable TextStyle 'TextStyle:s72 FaceName:s32 Size:i2 Color:I4 StyleBits:I2
     'Normal~Segoe UI~9~3289650~0','Title~Segoe UI~16~1513239~1','Lead~Segoe UI~10~2368548~1'
 )
 Add-MsiTable Dialog 'Dialog:s72 HCentering:i2 VCentering:i2 Width:i2 Height:i2 Attributes:i4 Title:L128 Control_First:s50 Control_Default:S50 Control_Cancel:S50' Dialog @(
-    'Welcome~50~50~370~239~3~Rewind [ProductVersion]~Install~Install~Cancel',
+    'Welcome~50~50~370~279~3~Rewind [ProductVersion]~Install~Install~Cancel',
+    'Browse~50~50~370~239~3~Папка для Rewind~Drives~OK~Back',
     'Progress~50~50~370~93~1~Rewind [ProductVersion]~Heading~~',
     'Done~50~50~370~145~3~Rewind [ProductVersion]~Close~Close~Close',
     'Failed~50~50~370~145~3~Rewind [ProductVersion]~Close~Close~Close'
@@ -151,10 +163,20 @@ $controls = @(
     'Welcome~Lead~Text~19~46~332~20~3~~{\Lead}Сохраняйте последние пять минут игры~~',
     'Welcome~Body~Text~19~70~328~39~3~~Rewind установится для текущего пользователя. Ярлык появится в меню «Пуск». В комплекте есть FFmpeg.~~',
     'Welcome~Info~Text~19~112~330~50~3~~При первом запуске Rewind начнёт захват экранов, звука приложений и микрофона в оперативную память. Пауза очищает историю. Установка не включает автозапуск.~~',
-    'Welcome~Folder~Text~19~168~330~25~3~~[APPDIR]~~',
-    'Welcome~Rule~Line~0~198~370~1~1~~~~',
-    'Welcome~Install~PushButton~180~207~92~21~3~~Установить~Cancel~',
-    'Welcome~Cancel~PushButton~278~207~74~21~3~~Отмена~Install~',
+    'Welcome~Label~Text~19~161~330~14~3~~Выберите отдельную папку Rewind с правом записи~~',
+    'Welcome~Folder~PathEdit~19~178~250~18~3~APPDIR~~Choose~',
+    'Welcome~Choose~PushButton~275~177~76~20~3~~Обзор…~Path~',
+    'Welcome~Path~CheckBox~19~204~330~20~3~ADD_TO_PATH~Добавить Rewind и FFmpeg в PATH пользователя~Install~',
+    'Welcome~Rule~Line~0~238~370~1~1~~~~',
+    'Welcome~Install~PushButton~180~247~92~21~3~~Установить~Cancel~',
+    'Welcome~Cancel~PushButton~278~247~74~21~3~~Отмена~Folder~',
+    'Browse~Drives~DirectoryCombo~15~12~236~80~393219~APPDIR~~Up~',
+    'Browse~Up~PushButton~255~11~46~20~3~~Вверх~Create~',
+    'Browse~Create~PushButton~304~11~54~20~3~~Создать~Folders~',
+    'Browse~Folders~DirectoryList~15~36~342~126~3~APPDIR~~Entry~',
+    'Browse~Entry~PathEdit~15~169~342~18~3~APPDIR~~OK~',
+    'Browse~OK~PushButton~190~203~80~21~3~~Выбрать~Back~',
+    'Browse~Back~PushButton~277~203~80~21~3~~Отмена~Drives~',
     'Progress~Heading~Text~18~13~335~23~3~~{\Lead}Настройка Rewind~~',
     'Progress~Bar~ProgressBar~19~43~332~12~1~~~~',
     'Done~Heading~Text~18~13~330~26~3~~{\Title}Rewind установлен~~',
@@ -166,7 +188,11 @@ $controls = @(
 )
 Add-MsiTable Control 'Dialog_:s72 Control:s50 Type:s20 X:i2 Y:i2 Width:i2 Height:i2 Attributes:I4 Property:S50 Text:L0 Control_Next:S50 Help:L50' 'Dialog_ Control' $controls
 Add-MsiTable ControlEvent 'Dialog_:s72 Control_:s50 Event:s50 Argument:s255 Condition:S255 Ordering:I2' 'Dialog_ Control_ Event Argument Condition' @(
-    'Welcome~Install~EndDialog~Return~1~1','Welcome~Cancel~EndDialog~Exit~1~1',
+    'Welcome~Choose~[PREV_DIR]~[APPDIR]~1~1','Welcome~Choose~SpawnDialog~Browse~1~2',
+    'Browse~Up~DirectoryListUp~0~1~1','Browse~Create~DirectoryListNew~0~1~1',
+    'Browse~OK~SetTargetPath~APPDIR~1~1','Browse~OK~EndDialog~Return~1~2',
+    'Browse~Back~[APPDIR]~[PREV_DIR]~1~1','Browse~Back~EndDialog~Return~1~2',
+    'Welcome~Install~SetTargetPath~APPDIR~1~1','Welcome~Install~EndDialog~Return~1~2','Welcome~Cancel~EndDialog~Exit~1~1',
     'Done~Close~EndDialog~Return~1~1','Failed~Close~EndDialog~Return~1~1'
 )
 Add-MsiTable EventMapping 'Dialog_:s72 Control_:s50 Event:s50 Attribute:s50' 'Dialog_ Control_ Event' @('Progress~Bar~SetProgress~Progress')
@@ -185,3 +211,16 @@ foreach ($obj in @($record,$view,$summary,$db,$installer)){[void][Runtime.Intero
 [IO.File]::Move($draft,$package,$true)
 Write-Host "Built $package"
 
+
+
+# A fresh allowlist prevents accidental publication of local settings and recordings.
+$zip = Join-Path $release "Rewind-$version-win64-portable.zip"
+$portable = Join-Path $stage ("zip-"+[guid]::NewGuid().ToString('N')+"\Rewind")
+New-Item -ItemType Directory -Path $portable | Out-Null
+foreach ($key in $files.Keys) {
+    $source = if ($key -eq 'RewindExe') {Join-Path $root 'target\portable\rewind.exe'} else {$files[$key][1]}
+    Copy-Item -LiteralPath $source -Destination (Join-Path $portable $files[$key][0])
+}
+[IO.Compression.ZipFile]::CreateFromDirectory($portable,"$portable.zip",[IO.Compression.CompressionLevel]::Optimal,$true)
+[IO.File]::Move("$portable.zip",$zip,$true)
+Write-Host "Built $zip"

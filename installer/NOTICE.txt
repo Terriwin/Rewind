@@ -1,14 +1,9 @@
-Rewind 0.6.0 | Windows x64
-Local test build. Source and build scripts are in the Rewind project.
-Rewind is distributed under GPL-3.0-or-later. See LICENSE.txt.
+Rewind | Windows x64 | GPL-3.0-or-later. See LICENSE.txt.
+Local build. Rewind sources and packaging scripts are in the Rewind project.
 
-This package includes a separate FFmpeg executable from the local Gyan.FFmpeg
-installation (https://www.gyan.dev/ffmpeg/builds/). FFmpeg is an independent
-project (https://ffmpeg.org/). Its included build reports GPL v3 or later.
-No NVIDIA driver or proprietary SDK installer is bundled.
-This is a local-use package. Before public distribution, supply corresponding
+The separate FFmpeg executable is Gyan's 9.1 full build, GPL v3 or later.
+See FFmpeg.txt for configuration, project and source revision.
+https://www.gyan.dev/ffmpeg/builds/
+https://ffmpeg.org/legal.html
+No GPU drivers are included. Before public distribution, supply corresponding
 sources and notices for the exact build and all applicable dependencies.
-
-No recording starts as part of setup. On first manual launch, the defaults
-enable screen, application audio and microphone capture. Pause clears history.
-

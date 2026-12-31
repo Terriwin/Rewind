@@ -23,7 +23,7 @@ public static class RewindMsiPreview {
         try{
             Check(MsiOpenDatabaseW(file,IntPtr.Zero,out db));
 
-            foreach(string name in new string[]{"Welcome","Progress","Done","Failed"}) {
+            foreach(string name in new string[]{"Welcome","Browse","Progress","Done","Failed"}) {
                 Check(MsiEnableUIPreview(db,out preview));
                 Check(MsiPreviewDialogW(preview,name));
                 Check(MsiCloseHandle(preview));preview=0;
@@ -42,15 +42,33 @@ $out = Join-Path $root ('target\verify-'+[guid]::NewGuid().ToString('N').Substri
 $p = Start-Process -FilePath 'msiexec.exe' -WindowStyle Hidden -ArgumentList "/a ""$Package"" /qn /norestart TARGETDIR=""$out"" /L*v ""$out.log""" -PassThru -Wait
 if ($p.ExitCode -ne 0) {throw "Administrative image failed ($($p.ExitCode)). See $out.log"}
 $dir = Join-Path $out 'Programs\Rewind'
-$items = @{RewindExe='Rewind.exe';FFmpegExe='ffmpeg.exe';Notice='NOTICE.txt';License='LICENSE.txt';Readme='README.md'}
-foreach ($id in $items.Keys) {
-    $actual = Get-FileHash -LiteralPath (Join-Path $dir $items[$id])
-    $expected = Get-FileHash -LiteralPath (Join-Path $root "target\msi\$id")
-    if ($actual.Hash -ne $expected.Hash){throw "Different payload in $id"}
+$items = @{RewindExe='Rewind.exe';FFmpegExe='ffmpeg.exe';Notice='NOTICE.txt';License='LICENSE.txt';Readme='FFmpeg.txt';Guide='START.txt'}
+$zip = $Package -replace '-x64\.msi$','-win64-portable.zip'
+$portable = Join-Path $out 'Проверка ZIP'
+[IO.Compression.ZipFile]::ExtractToDirectory($zip,$portable)
+foreach ($folder in @($dir,(Join-Path $portable 'Rewind'))) {
+    if (@(Get-ChildItem -LiteralPath $folder -Force).Count -ne $items.Count) {throw "Unexpected files in $folder"}
+    foreach ($id in $items.Keys) {
+        $actual = Get-FileHash -LiteralPath (Join-Path $folder $items[$id])
+        $reference = if ($folder -ne $dir -and $id -eq 'RewindExe') {'target\portable\rewind.exe'} else {"target\msi\$id"}
+        $expected = Get-FileHash -LiteralPath (Join-Path $root $reference)
+        if ($actual.Hash -ne $expected.Hash){throw "Different payload in $id"}
+    }
+    Write-Host "Payload verified in $folder"
+    foreach ($mode in @('--self-test --tray','--check-encoders')) {
+        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $folder 'Rewind.exe'),$mode)
+        $info.WorkingDirectory = $out
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.WindowStyle = 'Hidden'
+        $info.RedirectStandardOutput = $true
+        $info.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+        $info.Environment['LOCALAPPDATA'] = $out
+        $proc = [Diagnostics.Process]::Start($info)
+        $output = $proc.StandardOutput.ReadToEndAsync()
+        if (!$proc.WaitForExit(45000)) { $proc.Kill($true); throw "$mode timed out" }
+        Write-Host $output.Result
+        if ($proc.ExitCode -ne 0) {throw "$mode failed ($($proc.ExitCode))"}
+        Write-Host "$mode OK"
+    }
 }
-Write-Host "All five files match the build"
-# Restrict PATH to Windows, leaving only the package-local FFmpeg available.
-$proc = Start-Process -FilePath (Join-Path $dir 'Rewind.exe') -ArgumentList '--self-test','--tray' -WorkingDirectory $out -WindowStyle Hidden -PassThru -Environment @{PATH="$env:SystemRoot\System32;$env:SystemRoot"}
-if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) {throw "Packaged self-test failed ($($proc.ExitCode))"}
-Write-Host "Rewind synthetic self-test OK in $dir"
-
