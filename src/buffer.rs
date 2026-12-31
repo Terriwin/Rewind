@@ -6,6 +6,22 @@ pub enum Codec {
     Av1,
 }
 impl Codec {
+    pub const ALL: [Self; 3] = [Self::H264, Self::Hevc, Self::Av1];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+    // Keep the 0.8 quality control; AV1 uses a wider quantizer scale.
+    pub fn qp(self, quality: u32) -> u32 {
+        if self == Self::Av1 {
+            quality * 4
+        } else {
+            quality
+        }
+    }
     pub fn encoder(self) -> &'static str {
         match self {
             Self::H264 => "h264_nvenc",

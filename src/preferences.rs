@@ -2,6 +2,7 @@ use crate::{
     OverlayCapture, Settings,
     audio::Mode,
     bridge::{self, Reply, Request},
+    buffer::Codec,
     language::{self, tr},
     options::Stamp,
 };
@@ -52,7 +53,19 @@ pub fn run() -> eframe::Result {
                 ctx.send_viewport_cmd(V::Close);
                 ctx.request_repaint();
             });
+            let (sender, probes) = mpsc::channel();
+            let wake = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                for (i, codec) in Codec::ALL.into_iter().enumerate() {
+                    if sender.send((i, crate::capture::available(codec))).is_err() {
+                        break;
+                    }
+                    wake.request_repaint();
+                }
+            });
             let mut window = Preferences {
+                probes,
+                available: [None; 3],
                 writer: Box::new(io::stdout()),
                 current: *cfg.clone(),
                 draft: *cfg,
@@ -76,6 +89,8 @@ pub fn run() -> eframe::Result {
 }
 
 struct Preferences {
+    probes: mpsc::Receiver<(usize, bool)>,
+    available: [Option<bool>; 3],
     writer: Box<dyn io::Write>,
     current: Settings,
     draft: Settings,
@@ -203,7 +218,8 @@ impl Preferences {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                label(ui, tr("NVENC   /   H.264", "NVENC   /   H.264"));
+                ui.add_sized([120., 28.], egui::Label::new("NVENC"));
+
                 ui.selectable_value(&mut cfg.options.cbr, false, tr("Качество", "Quality"));
                 ui.selectable_value(&mut cfg.options.cbr, true, tr("Битрейт", "Bitrate"));
             });
@@ -214,10 +230,39 @@ impl Preferences {
                 ));
             } else {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut cfg.qp, 16..=32).text("QP"));
-                    ui.weak(tr("Меньше — выше качество", "Lower means better quality"));
+                    ui.add(egui::Slider::new(&mut cfg.qp, 16..=32).text(tr("Уровень", "Level")));
+                    ui.weak(format!("QP {}", cfg.options.codec.qp(cfg.qp)));
+                    for (n, title) in [
+                        (28, tr("Эконом", "Small")),
+                        (21, tr("Баланс", "Balanced")),
+                        (17, tr("Высокое", "High")),
+                    ] {
+                        ui.selectable_value(&mut cfg.qp, n, title);
+                    }
                 });
             }
+            ui.horizontal(|ui| {
+                ui.add_sized([120., 28.], egui::Label::new(tr("Кодек", "Codec")));
+                for (codec, status) in Codec::ALL.into_iter().zip(self.available) {
+                    let hint = if status.is_none() {
+                        tr("Проверяем NVENC…", "Checking NVENC…")
+                    } else {
+                        tr(
+                            "Проверь драйвер и свободные сеансы NVENC.",
+                            "Check driver and free NVENC sessions.",
+                        )
+                    };
+                    ui.add_enabled_ui(status == Some(true), |ui| {
+                        ui.selectable_value(&mut cfg.options.codec, codec, codec.label())
+                            .on_disabled_hover_text(hint);
+                    });
+                }
+                if self.available.contains(&None) {
+                    ui.spinner();
+                } else if self.available[cfg.options.codec as usize] == Some(false) {
+                    ui.colored_label(C::LIGHT_YELLOW, tr("Недоступен", "Unavailable"));
+                }
+            });
         });
         card(ui, |ui| {
             label(
@@ -589,6 +634,9 @@ impl eframe::App for Preferences {
 }
 impl Preferences {
     fn render(&mut self, ui: &mut Ui) {
+        for (i, ok) in self.probes.try_iter() {
+            self.available[i] = Some(ok);
+        }
         let ctx = ui.ctx().clone();
         let pages = [
             tr("Запись", "Recording"),
@@ -612,7 +660,7 @@ impl Preferences {
             .show(ui, |ui| {
                 ui.add_space(8.);
                 ui.label(RichText::new("Rewind").size(23.).strong().color(C::WHITE));
-                ui.weak("v0.8.0");
+                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
                 ui.add_space(14.);
                 for (n, title) in pages.iter().enumerate() {
                     if ui
@@ -641,7 +689,11 @@ impl Preferences {
                     let dirty = self.reset || self.current != self.draft;
                     if ui
                         .add_enabled(
-                            !self.waiting && dirty,
+                            !self.waiting
+                                && dirty
+                                && (self.current.options.codec == self.draft.options.codec
+                                    || self.available[self.draft.options.codec as usize]
+                                        == Some(true)),
                             Button::new(
                                 RichText::new(tr("Применить", "Apply")).color(C::from_gray(21)),
                             )
@@ -736,6 +788,8 @@ mod tests {
             startup: false,
             shared: false,
             rx: mpsc::channel().1,
+            probes: mpsc::channel().1,
+            available: [Some(true); 3],
             page: 0,
             waiting: false,
             reset: false,
@@ -774,9 +828,15 @@ mod tests {
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
+        app.available[2] = Some(false);
+        click(&mut app, 525., 295.);
+        assert_eq!(app.draft.options.codec, Codec::H264);
+        app.available[2] = Some(true);
+        click(&mut app, 525., 295.);
+        assert_eq!(app.draft.options.codec, Codec::Av1);
         click(&mut app, 476., 210.);
         assert!(app.draft.options.cbr, "CBR");
-        click(&mut app, 645., 350.);
+        click(&mut app, 645., 393.);
         assert_eq!(app.draft.options.seconds, 1200);
         for (page, y) in [(1, 170.), (2, 219.), (3, 268.), (4, 317.)] {
             click(&mut app, 90., y);
@@ -789,8 +849,10 @@ mod tests {
             panic!()
         };
         assert!(cfg.options.cbr && cfg.options.seconds == 1200 && !reset);
+        assert_eq!(cfg.options.codec, Codec::Av1);
         app.reset_draft();
         assert!(app.draft.paused && app.reset && !app.draft.options.cbr);
         assert_eq!(app.draft.options.seconds, 300);
+        assert_eq!(app.draft.options.codec, Codec::H264);
     }
 }

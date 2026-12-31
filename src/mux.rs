@@ -273,7 +273,7 @@ fn encode(
                 "-rc",
                 "constqp",
                 "-qp",
-                &edit.qp.to_string(),
+                &clip.codec().qp(edit.qp).to_string(),
                 "-pix_fmt",
                 "yuv420p",
             ]

@@ -124,12 +124,23 @@ impl Recorder {
         if synthetic && codec == Codec::H264 {
             c.args(["-preset", "ultrafast", "-sc_threshold", "0"]);
         } else {
-            c.args(["-preset", "p4", "-tune", "ll", "-no-scenecut", "1"]);
+            c.args([
+                "-preset",
+                "p4",
+                "-tune",
+                "ll",
+                "-no-scenecut",
+                "1",
+                "-delay",
+                "1",
+                "-surfaces",
+                "4",
+            ]);
             if let Some(rate) = mbps {
                 let b = format!("{rate}M");
                 c.args(["-rc", "cbr", "-b:v", &b, "-maxrate", &b, "-bufsize", &b]);
             } else {
-                c.args(["-rc", "constqp", "-qp", &qp.to_string()]);
+                c.args(["-rc", "constqp", "-qp", &codec.qp(qp).to_string()]);
             }
         }
         c.args([
@@ -436,4 +447,88 @@ fn dual_codecs() {
             assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
         }
     }
+}
+
+// Probe a real hardware session, not the list of encoders compiled into FFmpeg.
+pub fn available(codec: Codec) -> bool {
+    use std::time::Duration;
+    let Ok(mut child) = ff()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=640x360:rate=30",
+            "-frames:v",
+            "2",
+            "-c:v",
+            codec.encoder(),
+            "-bf",
+            "0",
+            "-tune",
+            "ll",
+            "-surfaces",
+            "4",
+            "-delay",
+            "1",
+            "-f",
+            codec.format(),
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(40))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Probe the three hardware encoders on an AV1-capable NVIDIA GPU"]
+fn all_encoders() {
+    for codec in Codec::ALL {
+        assert!(available(codec), "{codec:?}");
+    }
+}
+
+#[test]
+fn ivf_rejects_broken_groups() {
+    let mut bytes = Vec::from(*b"DKIF\0\0\x20\0AV01");
+    bytes.resize(32, 0);
+    bytes[16] = 2;
+    bytes[20] = 1;
+    let ring = Mutex::new(Ring::default());
+    ring.lock().unwrap().codec = Codec::Av1;
+    for pts in [0u64, 1, 2, 3, 4, 6] {
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(pts.to_le_bytes());
+        bytes.push(42);
+    }
+    assert!(drain_ivf(&mut bytes.as_slice(), &ring, 2).is_err());
+    let clip = ring.lock().unwrap().snapshot();
+    assert_eq!(clip.0.len(), 2);
+    let mut all = Vec::new();
+    clip.write(&mut all).unwrap();
+    assert_eq!(all, bytes[..32 + 4 * 13]);
+    let mut tail = Vec::new();
+    clip.last(1).write(&mut tail).unwrap();
+    assert_eq!(tail[..32], bytes[..32]);
+    assert_eq!(tail[32..], bytes[58..84]);
+    bytes[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(drain_ivf(&mut bytes.as_slice(), &ring, 2).is_err());
+    assert_eq!(ring.lock().unwrap().stats().0, 2);
 }

@@ -293,8 +293,22 @@ mod tests {
     fn playback_and_seek() {
         let r = capture::Recorder::start(0, 30, 20, true).unwrap();
         thread::sleep(Duration::from_millis(3650));
-        let clip = r.clip().last(2);
-        drop(r);
+        check(r.clip().last(2));
+    }
+    #[test]
+    #[ignore = "Seek HEVC and AV1 in single and dual preview with NVENC"]
+    fn nvenc_seek() {
+        use crate::buffer::Codec;
+        for codec in [Codec::Hevc, Codec::Av1] {
+            let r = capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
+            thread::sleep(Duration::from_millis(3650));
+            let clip = r.clip().last(2);
+            drop(r);
+            check(clip);
+        }
+    }
+    fn check(clip: crate::buffer::Clip) {
+        assert_eq!(clip.0.len(), 2);
         for dual in [false, true] {
             let player = Player::spawn(
                 Default::default(),
