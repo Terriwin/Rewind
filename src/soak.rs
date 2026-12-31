@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::{ProcessStatus::*, Threading::*},
 };
-fn usage(pid: u32) -> (usize, u32) {
+pub(crate) fn usage(pid: u32) -> (usize, u32) {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
         assert!(!h.is_null());
@@ -286,4 +286,92 @@ fn audio_memory_soak() {
     drop(engine);
     thread::sleep(Duration::from_secs(2));
     println!("after {:?}", usage(pid));
+}
+
+#[test]
+#[ignore = "Restart configured audio 12 times in RAM, logging only aggregate resource counts"]
+fn live_audio_restarts() {
+    let settings = crate::Settings::load(&crate::prefs()).unwrap();
+    assert!(!settings.paused);
+    let pid = std::process::id();
+    let mut file = std::fs::File::create("target/audio-restarts.csv").unwrap();
+    writeln!(file, "cycle,active,errors,private_after,handles_after").unwrap();
+    let (p, h) = usage(pid);
+    writeln!(file, "0,0,0,{p},{h}").unwrap();
+    let mut counts = Vec::new();
+    for cycle in 1..=12 {
+        let engine = crate::audio::Engine::start(settings.sound.clone());
+        thread::sleep(Duration::from_secs(2));
+        let (active, errors) = {
+            let state = engine.state.lock().unwrap();
+            (state.active.len(), state.errors.len())
+        };
+        let weak = std::sync::Arc::downgrade(&engine.state);
+        drop(engine);
+        assert!(weak.upgrade().is_none());
+        thread::sleep(Duration::from_secs(1));
+        let (p, h) = usage(pid);
+        writeln!(file, "{cycle},{active},{errors},{p},{h}").unwrap();
+        counts.push(h);
+    }
+    thread::sleep(Duration::from_secs(10));
+    println!(
+        "handles after each stop {counts:?}, after cooldown {:?}",
+        usage(pid)
+    );
+    let warm = &counts[3..];
+    assert!(
+        warm.last().unwrap() <= &(warm[0] + 12),
+        "Check whether Windows audio handles keep accumulating"
+    );
+}
+
+#[test]
+#[ignore = "Two accelerated hours at variable desktop bitrates, about 1 GiB of RAM"]
+fn high_bitrate_soak() {
+    use crate::buffer::{Ring, TS};
+    let mut rings = [Ring::default(), Ring::default()];
+    let pid = std::process::id();
+    let mut packet = [0u8; TS];
+    packet[0] = 0x47;
+    packet[1] = 0x40;
+    let mut rng = 73812u32;
+    let mut file = std::fs::File::create("target/high-rate.csv").unwrap();
+    writeln!(file, "sec,video,private_app,extra").unwrap();
+    let mut previous = None;
+    for sec in 0..=7200 {
+        let stamp = Instant::now();
+        for (i, ring) in rings.iter_mut().enumerate() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            // Vary the main display from ~0.2 to 6 MiB/s and the other around 0.2 MiB/s.
+            let count = if i == 0 {
+                1000 + rng % 32000
+            } else {
+                750 + rng % 600
+            };
+            for k in 0..count {
+                packet[2] = u8::from(k != 0);
+                ring.packet(&packet, stamp).unwrap();
+            }
+        }
+        if sec > 0 && sec % 300 == 0 {
+            let video = rings.iter().map(|r| r.stats().1).sum::<usize>();
+            let private = usage(pid).0;
+            writeln!(
+                file,
+                "{sec},{video},{private},{}",
+                private.saturating_sub(video)
+            )
+            .unwrap();
+            if let Some(old) = previous.take() {
+                let weak: std::sync::Weak<[u8]> = old;
+                assert!(weak.upgrade().is_none());
+            }
+            previous = Some(std::sync::Arc::downgrade(&rings[0].snapshot().0[0].data));
+            assert!(rings.iter().all(|r| r.stats().0 == 300));
+        }
+    }
+    drop(rings);
+    assert!(previous.unwrap().upgrade().is_none());
+    println!("After 24 rotations and release {:?}", usage(pid));
 }

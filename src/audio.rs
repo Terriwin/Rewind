@@ -364,3 +364,55 @@ fn audio_soak() {
     assert_eq!(state.bytes, 0);
     assert!(state.tracks.is_empty());
 }
+
+#[test]
+#[ignore = "Two accelerated hours of nine stereo tracks with a repeating mixture of quiet and loud packets"]
+fn variable_audio_history() {
+    use crate::soak::usage;
+    let mut state = State::default();
+    let mut file = std::fs::File::create("target/variable-audio.csv").unwrap();
+    use std::io::Write;
+    writeln!(file, "sec,audio,pcm,packets,private_app,extra").unwrap();
+    let pid = std::process::id();
+    let origin = Instant::now();
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let quiet = std::array::from_fn::<_, 960, _>(|i| if i % 3 == 0 { -1i16 } else { 1 });
+    let loud = std::array::from_fn::<_, 960, _>(|i| (i as i16 - 480) * 60);
+    let mut warm = Vec::new();
+    let mut expected = None;
+    for sec in 0..7200 {
+        let start = origin + Duration::from_secs(sec);
+        for n in 0..100 {
+            let at = start + Duration::from_millis(n * 10);
+            for (i, name) in names.iter().enumerate() {
+                let frame = if (sec + n) % 9 == i as u64 {
+                    &loud
+                } else {
+                    &quiet
+                };
+                state.push(name, at, frame);
+            }
+        }
+        let elapsed = sec + 1;
+        state.prune_at(start + Duration::from_secs(1));
+        if elapsed % 300 == 0 {
+            let live = state.bytes;
+            let packets = state.packet_count();
+            let raw = state.pcm_bytes;
+            let private = usage(pid).0;
+            let extra = private.saturating_sub(live);
+            writeln!(file, "{elapsed},{live},{raw},{packets},{private},{extra}").unwrap();
+            if elapsed > 300 {
+                assert_eq!(packets, 302 * 900);
+                assert_eq!(raw, 302 * 9 * 192000);
+                assert_eq!(live, *expected.get_or_insert(live));
+            }
+            if elapsed >= 1800 {
+                warm.push(extra);
+            }
+        }
+    }
+    drop(state);
+    println!("Memory after release {:?}", usage(pid));
+    assert!(warm.iter().max().unwrap() - warm.iter().min().unwrap() < 32 * 1024 * 1024);
+}
