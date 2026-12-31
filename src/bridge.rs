@@ -276,3 +276,79 @@ fn validate_preferences() {
     s.options.seconds = 1201;
     assert!(s.validate().is_err());
 }
+
+#[test]
+#[ignore = "Explicit opt-in only: exercise Apply with the real paused Windows profile and restore it"]
+fn profile_apply() {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    assert_eq!(
+        std::env::var("REWIND_TEST_PROFILE").as_deref(),
+        Ok("paused")
+    );
+    assert!(crate::startup::single(true).unwrap(), "Close Rewind first");
+    let path = crate::prefs();
+    let bytes = std::fs::read(&path).unwrap();
+    let original = Settings::load(&path).unwrap();
+    assert!(original.paused);
+    struct Restore(Vec<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::startup::replace(&crate::prefs(), &self.0).unwrap();
+        }
+    }
+    let guard = Restore(bytes.clone());
+    let opts = eframe::NativeOptions {
+        event_loop_builder: Some(Box::new(|b| {
+            b.with_any_thread(true);
+        })),
+        persist_window: false,
+        viewport: egui::ViewportBuilder::default().with_visible(false),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Rewind profile test",
+        opts,
+        Box::new(move |cc| {
+            let mut app = App::new(cc)?;
+            assert!(app.cfg == original);
+            let mut next = app.cfg.clone();
+            next.options.folder = std::env::temp_dir().to_string_lossy().into_owned();
+            next.options.seconds = if next.options.seconds == 1200 {
+                60
+            } else {
+                1200
+            };
+            next.options.chime = !next.options.chime;
+            next.options.notify = !next.options.notify;
+            next.options.mic_key = "Ctrl+Shift+F11".into();
+            next.memory_mib = 3072;
+            let generation = app.generation;
+            app.apply_preferences(next.clone(), false).unwrap();
+            assert_eq!(generation, app.generation);
+            assert!(app.cfg == next && Settings::load(&crate::prefs())? == next);
+            assert!(app.extra[2].is_some());
+            let mut bad = next.clone();
+            bad.binds[0] = next.options.mic_key.clone();
+            assert!(app.apply_preferences(bad, false).is_err());
+            assert!(app.cfg == next && Settings::load(&crate::prefs())? == next);
+            next.options.cbr = !next.options.cbr;
+            next.paused = false;
+            app.apply_preferences(next.clone(), false).unwrap();
+            next.paused = true;
+            assert!(
+                app.generation > generation
+                    && app.cfg == next
+                    && Settings::load(&crate::prefs())? == next
+            );
+
+            // Return before entering the event loop so no UI or capture is started.
+            Err(std::io::Error::other("profile checks completed").into())
+        }),
+    );
+    assert!(
+        matches!(result,Err(eframe::Error::AppCreation(ref err)) if err.to_string()=="profile checks completed"),
+        "{result:?}"
+    );
+    drop(guard);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
