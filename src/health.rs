@@ -10,8 +10,85 @@ pub struct Watch {
     retry: Option<Instant>,
     failures: u32,
     pub recovering: bool,
+    pub disconnected: bool,
+    reason: Option<Failure>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Launch,
+    Stalled,
+    Encoder,
+    Display,
+    Stopped,
+}
+impl Failure {
+    fn classify(line: &str) -> Self {
+        let l = line.to_ascii_lowercase();
+        if [
+            "ddagrab",
+            "dxgi",
+            "duplicateoutput",
+            "access lost",
+            "desktop duplication",
+        ]
+        .iter()
+        .any(|token| l.contains(token))
+        {
+            Self::Display
+        } else if ["nvenc", "encode session", "encoder", "cuda"]
+            .iter()
+            .any(|token| l.contains(token))
+        {
+            Self::Encoder
+        } else {
+            Self::Stopped
+        }
+    }
+    fn hint(self) -> &'static str {
+        use crate::language::tr;
+        match self {
+            Self::Launch => tr(
+                "Не удалось запустить FFmpeg. Проверь путь и доступ к файлу.",
+                "Cannot start FFmpeg. Check its location and permissions.",
+            ),
+            Self::Stalled => tr(
+                "Нет новых кадров 8 секунд. Перезапускаем захват.",
+                "No frames for 8 seconds. Restarting capture.",
+            ),
+            Self::Encoder => tr(
+                "Ошибка кодировщика. Проверь кодек, драйвер и свободные сеансы NVENC.",
+                "Encoder failed. Check codec, driver and available NVENC sessions.",
+            ),
+            Self::Display => tr(
+                "DXGI потерял экран. Проверь режим игры и подключение.",
+                "DXGI lost the display. Check game mode and display connection.",
+            ),
+            Self::Stopped => tr(
+                "Видеопоток прерван. Перезапускаем захват.",
+                "Video stream interrupted. Restarting capture.",
+            ),
+        }
+    }
 }
 impl Watch {
+    pub fn detail(&self) -> String {
+        let hint = self
+            .reason
+            .map(Failure::hint)
+            .unwrap_or_else(|| crate::language::tr("Восстановление…", "Reconnecting…"));
+        if let Some(t) = self.retry {
+            let seconds = t
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil() as u32;
+            tr_format!(
+                "Повтор через {seconds} с. {hint}",
+                "Retry in {seconds}s. {hint}"
+            )
+        } else {
+            hint.into()
+        }
+    }
     fn failed(&mut self, now: Instant) {
         self.retry = Some(now + Duration::from_secs((1u64 << self.failures.min(5)).min(30)));
         self.failures = self.failures.saturating_add(1);
@@ -24,8 +101,16 @@ impl Watch {
         now: Instant,
         launch: impl FnOnce() -> Result<Recorder, String>,
     ) -> Option<&'static str> {
+        self.disconnected = mode.is_none();
         let mut event = None;
+        // Moving a monitor without changing its signal does not invalidate video.
+        if let (Some(old), Some(new)) = (self.mode, mode)
+            && old.same_signal(new)
+        {
+            self.mode = mode;
+        }
         if mode != self.mode {
+            self.reason = None;
             let previous = self.mode.take();
             self.mode = mode;
             self.retry = None;
@@ -41,14 +126,19 @@ impl Watch {
             }
         }
         if self.mode.is_none() {
-            self.recovering = true;
+            self.recovering = false;
             return event;
         }
         if let Some(r) = rec {
             let last = r.ring.lock().unwrap().last_complete();
             let start = self.started.unwrap_or(now);
-            let broken = !r.error.lock().unwrap().is_empty();
+            let failure = {
+                let msg = r.error.lock().unwrap();
+                (!msg.is_empty()).then(|| Failure::classify(&msg))
+            };
+            let broken = failure.is_some();
             if broken || now.saturating_duration_since(last.unwrap_or(start)) >= STALL {
+                self.reason = failure.or(Some(Failure::Stalled));
                 *rec = None;
                 self.failed(now);
                 return Some(if broken {
@@ -62,6 +152,7 @@ impl Watch {
                     self.failures = 0;
                 }
                 if self.recovering {
+                    self.reason = None;
                     self.recovering = false;
                     return Some("capture restored");
                 }
@@ -74,6 +165,7 @@ impl Watch {
                     self.retry = None;
                 }
                 Err(_) => {
+                    self.reason = Some(Failure::Launch);
                     self.failed(now);
                     return Some("encoder start failed");
                 }
@@ -136,6 +228,12 @@ impl crate::App {
         if self.cfg.paused || self.smoke.is_some() {
             return;
         }
+        if self.live_layout.modes != modes {
+            self.live_layout = crate::display::layout(modes);
+            if self.available == 0 {
+                self.layout = crate::display::layout(modes);
+            }
+        }
         if wake {
             crate::journal::write("resume: reinitializing capture");
             self.rec = Default::default();
@@ -163,7 +261,8 @@ impl crate::App {
                     )
                 })
             {
-                crate::journal::write(&format!("screen {}: {event}", i + 1));
+                let reason = self.watches[i].reason;
+                crate::journal::write(&format!("screen {}: {event} {reason:?}", i + 1));
             }
         }
         let mut audio = self.engine.as_ref().map(|e| e.state.lock().unwrap());
@@ -190,7 +289,20 @@ mod tests {
             rect: [0, 0, 1920, 1080],
             hz,
             rotation: 0,
+            hdr: None,
         }
+    }
+    #[test]
+    fn fault_diagnostics() {
+        assert_eq!(
+            Failure::classify("[ddagrab] DXGI_ERROR_ACCESS_LOST"),
+            Failure::Display
+        );
+        assert_eq!(
+            Failure::classify("[hevc_nvenc] OpenEncodeSessionEx failed"),
+            Failure::Encoder
+        );
+        assert_eq!(Failure::classify("Capture ended"), Failure::Stopped);
     }
     #[test]
     fn backoff_and_display_changes() {
@@ -207,6 +319,7 @@ mod tests {
             w.tick(&mut rec, Some(mode(60)), t, || panic!("too early"));
         }
         w.tick(&mut rec, None, now, || panic!("unplugged"));
+        assert!(w.disconnected && !w.recovering && w.reason.is_none());
         w.tick(&mut rec, Some(mode(144)), now, || Err("offline".into()));
         assert_eq!(w.failures, 1);
         assert!(resumed(0, 20_000_000));

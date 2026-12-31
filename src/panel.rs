@@ -39,17 +39,22 @@ impl App {
                     .iter()
                     .position(|w| w.recovering)
                     .map(|i| {
-                        let name = &self.layout.names[i];
-                        tr_format!("{name} • восстановление…", "{name} • reconnecting…")
+                        let name = &self.live_layout.names[i];
+                        format!("{name} • {}", self.watches[i].detail())
                     })
                     .unwrap_or_default();
+                let offline = self.watches.iter().any(|w| w.disconnected);
                 for r in self.rec.iter().flatten() {
                     let (s, b) = r.ring.lock().unwrap().stats();
                     ram += b;
                     live = live.max(s);
                     let msg = r.error.lock().unwrap();
-                    if !msg.is_empty() {
-                        error = msg.clone()
+                    if !msg.is_empty() && error.is_empty() {
+                        error = crate::language::tr(
+                            "Поток остановлен. Повторяем подключение…",
+                            "Stream stopped. Reconnecting…",
+                        )
+                        .into()
                     }
                 }
                 ui.horizontal(|ui| {
@@ -78,7 +83,11 @@ impl App {
                     } else if !error.is_empty() {
                         crate::language::tr("СБОЙ ЗАХВАТА", "CAPTURE ERROR").into()
                     } else {
-                        format!("REC   {}", clock(live))
+                        if offline && self.rec.iter().all(Option::is_none) {
+                            crate::language::tr("НЕТ ЭКРАНА", "NO DISPLAY").into()
+                        } else {
+                            format!("REC   {}", clock(live))
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -157,7 +166,14 @@ impl App {
                                         if !self.cfg.enabled[i] {
                                             crate::language::tr("Выключен", "Off")
                                         } else {
-                                            crate::language::tr("Нет кадра", "No frame")
+                                            if self.watches[i].disconnected {
+                                                crate::language::tr(
+                                                    "Нет подключения",
+                                                    "Disconnected",
+                                                )
+                                            } else {
+                                                crate::language::tr("Нет кадра", "No frame")
+                                            }
                                         },
                                         egui::FontId::proportional(14.),
                                         C::GRAY,

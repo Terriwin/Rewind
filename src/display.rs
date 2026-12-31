@@ -4,6 +4,17 @@ pub struct Mode {
     pub rect: [i32; 4],
     pub hz: u32,
     pub rotation: i32,
+    pub hdr: Option<bool>,
+}
+impl Mode {
+    pub fn same_signal(self, other: Self) -> bool {
+        let size = |m: Self| (m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]);
+        size(self) == size(other)
+            && Self {
+                rect: other.rect,
+                ..self
+            } == other
+    }
 }
 pub fn modes() -> [Option<Mode>; 2] {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
@@ -12,7 +23,12 @@ pub fn modes() -> [Option<Mode>; 2] {
             return [None; 2];
         };
         std::array::from_fn(|i| {
-            let d = a.EnumOutputs(i as u32).and_then(|o| o.GetDesc()).ok()?;
+            use windows::{
+                Win32::Graphics::Dxgi::{Common::*, IDXGIOutput6},
+                core::Interface,
+            };
+            let output = a.EnumOutputs(i as u32).ok()?;
+            let d = output.GetDesc().ok()?;
             if !d.AttachedToDesktop.as_bool() {
                 return None;
             }
@@ -35,6 +51,11 @@ pub fn modes() -> [Option<Mode>; 2] {
                     0
                 },
                 rotation: d.Rotation.0,
+                hdr: output
+                    .cast::<IDXGIOutput6>()
+                    .and_then(|o| o.GetDesc1())
+                    .ok()
+                    .map(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
             })
         })
     }
@@ -56,50 +77,106 @@ pub struct Layout {
     pub order: [usize; 2],
     pub primary: usize,
     pub names: [String; 2],
+    pub modes: [Option<Mode>; 2],
 }
 pub fn detect() -> Layout {
-    let mut layout = Layout {
-        order: [0, 1],
-        primary: 0,
-        names: [
-            crate::language::tr("Экран 1", "Screen 1").into(),
-            crate::language::tr("Экран 2", "Screen 2").into(),
-        ],
-    };
-    let mut coords = [(0, 0), (1, 0)];
-    // Use the same DXGI output indices as FFmpeg's ddagrab.
-    unsafe {
-        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return layout;
-        };
-        let Ok(a) = f.EnumAdapters1(0) else {
-            return layout;
-        };
-        for (i, pos) in coords.iter_mut().enumerate() {
-            if let Ok(d) = a.EnumOutputs(i as u32).and_then(|o| o.GetDesc()) {
-                let r = d.DesktopCoordinates;
-                *pos = (r.left, r.top);
-                if *pos == (0, 0) {
-                    layout.primary = i;
-                }
-                let name = String::from_utf16_lossy(&d.DeviceName);
-                if let Some(num) = name.trim_end_matches('\0').strip_prefix(r"\\.\DISPLAY") {
-                    layout.names[i] = tr_format!("Экран {num}", "Screen {num}");
-                }
-            }
+    layout(modes())
+}
+pub fn layout(modes: [Option<Mode>; 2]) -> Layout {
+    use crate::language::tr;
+    let primary = modes
+        .iter()
+        .position(|m| m.is_some_and(|d| d.rect[..2] == [0, 0]))
+        .or_else(|| modes.iter().position(Option::is_some))
+        .unwrap_or_default();
+    let mut names = [
+        tr("Экран 1", "Screen 1").to_owned(),
+        tr("Экран 2", "Screen 2").to_owned(),
+    ];
+    let mut order = [0, 1];
+    if let [Some(a), Some(b)] = modes {
+        // Stacked displays may have different widths and left edges.
+        let stacked = a.rect[3] <= b.rect[1] || b.rect[3] <= a.rect[1];
+        let axis = usize::from(stacked);
+        if a.rect[axis] > b.rect[axis] {
+            order.swap(0, 1);
         }
+        let [first, second] = order;
+        names[first] = if stacked {
+            tr("Верхний", "Top")
+        } else {
+            tr("Левый", "Left")
+        }
+        .into();
+        names[second] = if stacked {
+            tr("Нижний", "Bottom")
+        } else {
+            tr("Правый", "Right")
+        }
+        .into();
+    } else if primary == 1 {
+        order.swap(0, 1);
     }
-    layout.order.sort_by_key(|&i| coords[i]);
-    let [l, r] = layout.order;
-    if coords[l].0 != coords[r].0 {
-        layout.names[l] = crate::language::tr("Левый", "Left").into();
-        layout.names[r] = crate::language::tr("Правый", "Right").into();
-    } else {
-        layout.names[l] = crate::language::tr("Верхний", "Top").into();
-        layout.names[r] = crate::language::tr("Нижний", "Bottom").into();
+    if modes[primary].is_some() {
+        names[primary].push_str(tr(" · основной", " · primary"));
     }
-    layout.names[layout.primary].push_str(crate::language::tr(" · основной", " · primary"));
-    layout
+    Layout {
+        order,
+        primary,
+        names,
+        modes,
+    }
+}
+impl Layout {
+    pub fn description(&self, i: usize) -> String {
+        let Some(m) = self.modes[i] else {
+            return crate::language::tr("Нет подключения", "Disconnected").into();
+        };
+        let [l, t, r, b] = m.rect;
+        let mut text = format!("{}×{}", r - l, b - t);
+        if m.hz > 0 {
+            text.push_str(&tr_format!(" · {} Гц", " · {} Hz", m.hz));
+        }
+        if m.hdr == Some(true) {
+            text.push_str(" · HDR");
+        }
+        text
+    }
+}
+#[test]
+fn topology() {
+    let mode = |rect| {
+        Some(Mode {
+            rect,
+            hz: 60,
+            rotation: 0,
+            device: [0; 32],
+            hdr: None,
+        })
+    };
+    let main = mode([0, 0, 1920, 1080]);
+    let upper = mode([200, -1080, 1800, 0]);
+    let left = mode([-1080, -200, 0, 1720]);
+    let base = main.unwrap();
+    assert!(base.same_signal(Mode {
+        rect: [-1920, 0, 0, 1080],
+        ..base
+    }));
+    assert!(!base.same_signal(Mode {
+        hdr: Some(true),
+        ..base
+    }));
+    assert!(!base.same_signal(Mode { hz: 180, ..base }));
+    assert!(!base.same_signal(Mode {
+        rect: [0, 0, 1280, 720],
+        ..base
+    }));
+    assert_eq!(layout([main, upper]).order, [1, 0]);
+    assert_eq!(layout([main, left]).order, [1, 0]);
+    assert_eq!(layout([None, main]).primary, 1);
+    assert_eq!(layout([None, main]).order, [1, 0]);
+    assert_eq!(layout([left, main]).primary, 1);
+    assert_eq!(layout([None, None]).primary, 0);
 }
 #[test]
 fn windows_layout() {

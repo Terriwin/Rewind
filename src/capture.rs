@@ -38,7 +38,9 @@ fn progress(stderr: impl Read, stats: Arc<Mutex<Stats>>, fault: Arc<Mutex<String
     let mut prev = None;
     let (mut frames, mut bytes) = (0u64, 0u64);
     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-        if let Some((key, value)) = line.split_once('=') {
+        if let Some((key, value)) = line.split_once('=')
+            && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             let num = value.trim().parse::<u64>().unwrap_or(0);
             match key {
                 "frame" => frames = num,
@@ -58,8 +60,8 @@ fn progress(stderr: impl Read, stats: Arc<Mutex<Stats>>, fault: Arc<Mutex<String
                 }
                 _ => {}
             }
-        } else if !line.is_empty() {
-            diagnostic = Some(line);
+        } else if !line.is_empty() && diagnostic.is_none() {
+            diagnostic = Some(line.chars().take(240).collect::<String>());
         }
     }
     if let Some(line) = diagnostic {
@@ -575,7 +577,7 @@ fn mixed_aspect_and_fps() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(result.stdout.len(), 640 * 180 * 3 * 60);
-    for frame in result.stdout.chunks_exact(640 * 180 * 3) {
+    for frame in result.stdout.as_chunks::<{ 640 * 180 * 3 }>().0 {
         let pixel = |x: usize, y: usize| {
             let p = (y * 640 + x) * 3;
             &frame[p..p + 3]

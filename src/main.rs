@@ -193,6 +193,7 @@ struct App {
     omit: std::collections::BTreeSet<String>,
     mixing: bool,
     layout: display::Layout,
+    live_layout: display::Layout,
     _tray: TrayIcon,
     items: Vec<MenuItem>,
     keys: GlobalHotKeyManager,
@@ -376,6 +377,7 @@ impl App {
             context: ctx.clone(),
             editor: Default::default(),
             layout: display::detect(),
+            live_layout: display::detect(),
             _tray: tray,
             items,
             keys,
@@ -414,7 +416,8 @@ impl App {
     }
     fn translate(&mut self) {
         language::set(self.cfg.english);
-        self.layout = display::detect();
+        self.layout = display::layout(self.layout.modes);
+        self.live_layout = display::layout(self.live_layout.modes);
         self.items[0].set_text(format!("Rewind    {}", self.cfg.options.menu_key));
         for (item, label) in self.items.iter().skip(1).zip([
             crate::language::tr("Пауза / Продолжить", "Pause / Resume"),
@@ -544,6 +547,7 @@ impl App {
     fn freeze(&mut self) {
         self.clear();
         self.tail = false;
+        self.layout = display::layout(self.live_layout.modes);
         self.frozen = self.snapshot();
         self.pinned = self.live_audio();
         self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
@@ -650,7 +654,11 @@ impl App {
         }
         let mix = self.cfg.sound.mix;
         let stems = self.cfg.sound.stems;
-        let order = self.layout.order;
+        let order = if quick {
+            self.live_layout.order
+        } else {
+            self.layout.order
+        };
         let qp = self.cfg.qp;
         let options = self.cfg.options.clone();
         let stamp = options::Stamp::now();
@@ -742,9 +750,7 @@ impl App {
             self.show_resources = false;
         }
         if self.visible {
-            self.layout = display::detect();
-        }
-        if self.visible {
+            self.live_layout = display::detect();
             self.freeze();
             self.follow = self.available == 0 || self.smoke.is_some();
         } else {

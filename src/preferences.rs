@@ -81,6 +81,7 @@ pub fn run() -> eframe::Result {
                 error: false,
                 mics: vec![],
                 layout: crate::display::detect(),
+                refresh_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
             };
             window.protect();
             Ok(Box::new(window))
@@ -106,6 +107,7 @@ struct Preferences {
     error: bool,
     mics: Vec<(String, String)>,
     layout: crate::display::Layout,
+    refresh_at: std::time::Instant,
 }
 fn pick_folder(hwnd: isize) -> windows::core::Result<String> {
     use windows::Win32::{Foundation::HWND, System::Com::*, UI::Shell::*};
@@ -196,6 +198,11 @@ impl Preferences {
                         [185., 28.],
                         egui::Checkbox::new(&mut cfg.enabled[i], &self.layout.names[i]),
                     );
+                    ui.add_sized(
+                        [149., 28.],
+                        egui::Label::new(self.layout.description(i)).truncate(),
+                    )
+                    .on_hover_text(self.layout.description(i));
                     ui.add_enabled_ui(cfg.enabled[i], |ui| {
                         for fps in [30, 60] {
                             ui.selectable_value(&mut cfg.fps[i], fps, format!("{fps} FPS"));
@@ -209,6 +216,21 @@ impl Preferences {
                         }
                     });
                 });
+            }
+            if self
+                .layout
+                .modes
+                .iter()
+                .flatten()
+                .any(|m| m.hdr == Some(true))
+            {
+                ui.colored_label(
+                    C::LIGHT_YELLOW,
+                    tr(
+                        "Обнаружен HDR. Rewind записывает SDR 8 бит. Цвета могут отличаться.",
+                        "HDR detected. Rewind records 8-bit SDR. Colors may differ.",
+                    ),
+                );
             }
             if let Some(first) = cfg.enabled.iter().position(|v| *v)
                 && (cfg.quick >= 2 && cfg.enabled.contains(&false)
@@ -634,6 +656,15 @@ impl eframe::App for Preferences {
 }
 impl Preferences {
     fn render(&mut self, ui: &mut Ui) {
+        if self.page == 0 || self.page == 2 {
+            let now = std::time::Instant::now();
+            if now >= self.refresh_at {
+                self.layout = crate::display::detect();
+                self.refresh_at = now + std::time::Duration::from_secs(2);
+            }
+            ui.ctx()
+                .request_repaint_after(self.refresh_at.saturating_duration_since(now));
+        }
         for (i, ok) in self.probes.try_iter() {
             self.available[i] = Some(ok);
         }
@@ -798,7 +829,9 @@ mod tests {
             error: false,
             mics: vec![],
             layout: crate::display::detect(),
+            refresh_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
         };
+        app.layout.modes = [None, None];
         let frame = |app: &mut Preferences, events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
