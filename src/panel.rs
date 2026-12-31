@@ -62,6 +62,9 @@ impl App {
                         ctx.send_viewport_cmd(V::StartDrag)
                     }
                     ui.add_space(16.);
+                    if self.overlay_capture == OverlayCapture::Shared {
+                        ui.colored_label(C::YELLOW, crate::language::tr("ДЕМКА", "SHARING"));
+                    }
                     ui.weak(if self.cfg.paused {
                         crate::language::tr("ПАУЗА", "PAUSED").into()
                     } else if !error.is_empty() {
@@ -302,7 +305,7 @@ impl App {
                     ui.weak(tr_format!("Буфер  {} МБ", "Buffer  {} MB", ram / 1048576));
                     let msg = if !error.is_empty() {
                         &error
-                    } else if !self.protected {
+                    } else if self.overlay_capture == OverlayCapture::Unknown {
                         crate::language::tr(
                             "Не удалось скрыть панель от захвата",
                             "Could not hide the overlay from capture",
@@ -406,6 +409,24 @@ impl App {
             ui.label(crate::language::tr("Язык", "Language"));
             ui.selectable_value(&mut d.english, false, "Русский");
             ui.selectable_value(&mut d.english, true, "English");
+            ui.separator();
+            use crate::language::tr;
+            let mut share = self.overlay_capture == OverlayCapture::Shared;
+            if ui.checkbox(&mut share, tr("Показывать оверлей на демке", "Show overlay in screen shares"))
+                .on_hover_text(tr("Сразу и до перезапуска. Панель будет видна и в откатах. В Discord показывай весь экран.",
+                                  "Applies immediately until restart. The overlay may appear in replays too. Share the entire display in Discord."))
+                .changed() {
+                let mode = if share {OverlayCapture::Shared} else {OverlayCapture::Hidden};
+                match mode.apply(self.hwnd) {
+                    Ok(mode) => {
+                        self.overlay_capture = mode;
+                        self.status = if share {
+                            tr("Оверлей может попасть в откаты", "Overlay may appear in replays").into()
+                        } else {String::new()};
+                    }
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
         });
         for i in self.layout.order {
             ui.horizontal(|ui| {

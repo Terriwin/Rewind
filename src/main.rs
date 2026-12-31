@@ -32,6 +32,59 @@ use tray_icon::{
 unsafe extern "system" {
     fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OverlayCapture {
+    Hidden,
+    Shared,
+    Unknown,
+}
+impl OverlayCapture {
+    fn apply(self, hwnd: isize) -> std::io::Result<Self> {
+        let affinity = match self {
+            Self::Hidden => 0x11, // WDA_EXCLUDEFROMCAPTURE
+            Self::Shared => 0,    // WDA_NONE
+            Self::Unknown => unreachable!(),
+        };
+        if unsafe { SetWindowDisplayAffinity(hwnd, affinity) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(self)
+    }
+}
+
+#[test]
+#[ignore = "Needs an interactive Windows desktop"]
+fn overlay_capture_roundtrip() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        for (mode, expected) in [
+            (OverlayCapture::Hidden, 0x11),
+            (OverlayCapture::Shared, 0),
+            (OverlayCapture::Hidden, 0x11),
+        ] {
+            mode.apply(hwnd as isize).unwrap();
+            let mut actual = 0;
+            assert_ne!(GetWindowDisplayAffinity(hwnd, &mut actual), 0);
+            assert_eq!(actual, expected);
+        }
+        DestroyWindow(hwnd);
+    }
+}
 fn output() -> PathBuf {
     PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
         .join("Videos")
@@ -138,7 +191,8 @@ struct App {
     generation: u64,
     seek: Option<Instant>,
     busy: bool,
-    protected: bool,
+    hwnd: isize,
+    overlay_capture: OverlayCapture,
     follow: bool,
     tail: bool,
     smoke: Option<Instant>,
@@ -153,12 +207,13 @@ impl App {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let ctx = cc.egui_ctx.clone();
-        let protected = match cc.window_handle()?.as_raw() {
-            RawWindowHandle::Win32(w) => unsafe {
-                SetWindowDisplayAffinity(w.hwnd.get(), 0x11) != 0
-            },
-            _ => false,
+        let hwnd = match cc.window_handle()?.as_raw() {
+            RawWindowHandle::Win32(w) => w.hwnd.get(),
+            _ => return Err("Expected a Win32 overlay window".into()),
         };
+        let overlay_capture = OverlayCapture::Hidden
+            .apply(hwnd)
+            .unwrap_or(OverlayCapture::Unknown);
         let (tx, rx) = mpsc::channel();
         let menu = Menu::new();
         let mut items = Vec::new();
@@ -327,7 +382,8 @@ impl App {
             tail: false,
             smoke,
             checked: false,
-            protected,
+            hwnd,
+            overlay_capture,
         };
         a.translate();
         a.bind();
