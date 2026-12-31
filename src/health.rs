@@ -1,0 +1,242 @@
+//! Independent retry state for the two capture processes.
+use crate::{capture::Recorder, display::Mode};
+use std::time::{Duration, Instant};
+
+const STALL: Duration = Duration::from_secs(8);
+#[derive(Default)]
+pub struct Watch {
+    mode: Option<Mode>,
+    started: Option<Instant>,
+    retry: Option<Instant>,
+    failures: u32,
+    pub recovering: bool,
+}
+impl Watch {
+    fn failed(&mut self, now: Instant) {
+        self.retry = Some(now + Duration::from_secs((1u64 << self.failures.min(5)).min(30)));
+        self.failures = self.failures.saturating_add(1);
+        self.recovering = true;
+    }
+    pub fn tick(
+        &mut self,
+        rec: &mut Option<Recorder>,
+        mode: Option<Mode>,
+        now: Instant,
+        launch: impl FnOnce() -> Result<Recorder, String>,
+    ) -> Option<&'static str> {
+        let mut event = None;
+        if mode != self.mode {
+            let previous = self.mode.take();
+            self.mode = mode;
+            self.retry = None;
+            self.failures = 0;
+            if previous.is_some() {
+                *rec = None;
+                self.recovering = true;
+                event = Some(if mode.is_none() {
+                    "display disconnected"
+                } else {
+                    "display mode changed"
+                });
+            }
+        }
+        if self.mode.is_none() {
+            self.recovering = true;
+            return event;
+        }
+        if let Some(r) = rec {
+            let last = r.ring.lock().unwrap().last_complete();
+            let start = self.started.unwrap_or(now);
+            let broken = !r.error.lock().unwrap().is_empty();
+            if broken || now.saturating_duration_since(last.unwrap_or(start)) >= STALL {
+                *rec = None;
+                self.failed(now);
+                return Some(if broken {
+                    "encoder exited"
+                } else {
+                    "no completed video segments"
+                });
+            }
+            if last.is_some() {
+                if now.saturating_duration_since(start) >= Duration::from_secs(15) {
+                    self.failures = 0;
+                }
+                if self.recovering {
+                    self.recovering = false;
+                    return Some("capture restored");
+                }
+            }
+        } else if self.retry.is_none_or(|t| now >= t) {
+            match launch() {
+                Ok(r) => {
+                    *rec = Some(r);
+                    self.started = Some(now);
+                    self.retry = None;
+                }
+                Err(_) => {
+                    self.failed(now);
+                    return Some("encoder start failed");
+                }
+            }
+        }
+        event
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryInterruptTime(time: *mut u64);
+    fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+}
+// Both clocks count in 100 ns units. Only the first includes sleep.
+pub fn sleep_ticks() -> u64 {
+    let (mut all, mut awake) = (0, 0);
+    unsafe {
+        QueryInterruptTime(&mut all);
+        if QueryUnbiasedInterruptTime(&mut awake) == 0 {
+            return 0;
+        }
+    }
+    all.saturating_sub(awake)
+}
+fn resumed(previous: u64, now: u64) -> bool {
+    now.saturating_sub(previous) > 5_000_000
+}
+
+pub fn listen(
+    enabled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ctx: eframe::egui::Context,
+    tx: std::sync::mpsc::Sender<crate::Event>,
+) {
+    let weak = std::sync::Arc::downgrade(enabled);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(flag) = weak.upgrade() else {
+                break;
+            };
+            if !flag.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if tx
+                .send(crate::Event::Health(crate::display::modes()))
+                .is_err()
+            {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+}
+impl crate::App {
+    pub fn health(&mut self, modes: [Option<Mode>; 2]) {
+        let ticks = sleep_ticks();
+        let wake = resumed(self.sleep_ticks, ticks);
+        self.sleep_ticks = ticks;
+        if self.cfg.paused || self.smoke.is_some() {
+            return;
+        }
+        if wake {
+            crate::journal::write("resume: reinitializing capture");
+            self.rec = Default::default();
+            self.watches = Default::default();
+            self.engine = None;
+        }
+        if !self.benchmark && self.engine.as_ref().is_none_or(|e| e.finished()) {
+            self.engine = Some(crate::audio::Engine::start(self.cfg.sound.clone()));
+        }
+        for (i, mode) in modes.into_iter().enumerate() {
+            if !self.cfg.enabled[i] {
+                continue;
+            }
+            let fps = self.cfg.fps[i];
+            let qp = self.cfg.qp;
+            if let Some(event) =
+                self.watches[i].tick(&mut self.rec[i], mode, Instant::now(), || {
+                    Recorder::start(i, fps, qp, false)
+                })
+            {
+                crate::journal::write(&format!("screen {}: {event}", i + 1));
+            }
+        }
+        let audio = self.engine.as_ref().map(|e| e.state.lock().unwrap());
+        let [a, b] = self
+            .rec
+            .each_ref()
+            .map(|r| r.as_ref().map(|v| v.ring.lock().unwrap()));
+        crate::budget::trim([a, b], audio, self.cfg.memory_mib * 1024 * 1024);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn mode(hz: u32) -> Mode {
+        Mode {
+            device: [0; 32],
+            rect: [0, 0, 1920, 1080],
+            hz,
+            rotation: 0,
+        }
+    }
+    #[test]
+    fn backoff_and_display_changes() {
+        let mut w = Watch::default();
+        let now = Instant::now();
+        let mut rec = None;
+        for i in 0..8 {
+            let t = w.retry.unwrap_or(now);
+            assert!(
+                w.tick(&mut rec, Some(mode(60)), t, || Err("offline".into()))
+                    .is_some()
+            );
+            assert_eq!(w.retry.unwrap() - t, Duration::from_secs((1 << i).min(30)));
+            w.tick(&mut rec, Some(mode(60)), t, || panic!("too early"));
+        }
+        w.tick(&mut rec, None, now, || panic!("unplugged"));
+        w.tick(&mut rec, Some(mode(144)), now, || Err("offline".into()));
+        assert_eq!(w.failures, 1);
+        assert!(resumed(0, 20_000_000));
+        assert!(!resumed(sleep_ticks(), sleep_ticks()));
+    }
+    #[test]
+    #[ignore = "Kills only its own synthetic FFmpeg and verifies independent recovery"]
+    fn recover_synthetic() {
+        let mut w = Watch::default();
+        let mut rec = None;
+        let mut other = Some(Recorder::start(1, 30, 21, true).unwrap());
+        let launch = || Recorder::start(0, 30, 21, true);
+        let m = Some(mode(60));
+        w.tick(&mut rec, m, Instant::now(), launch);
+        let old = rec.as_ref().unwrap().pid();
+        std::thread::sleep(Duration::from_secs(3));
+        let snapshot = rec.as_ref().unwrap().clip();
+        assert!(!snapshot.0.is_empty());
+        rec.as_mut().unwrap().kill_for_test();
+        for _ in 0..90 {
+            std::thread::sleep(Duration::from_millis(100));
+            w.tick(&mut rec, m, Instant::now(), launch);
+            if rec
+                .as_ref()
+                .is_some_and(|r| r.pid() != old && !r.clip().0.is_empty())
+                && !w.recovering
+            {
+                break;
+            }
+        }
+        let fresh = rec.as_ref().unwrap();
+        assert_ne!(fresh.pid(), old);
+        assert!(!fresh.clip().0.is_empty() && !w.recovering);
+        assert!(other.take().unwrap().clip().0.len() > snapshot.0.len());
+        assert!(crate::capture::preview(snapshot.last(1)).is_ok());
+        let later = Instant::now() + STALL + Duration::from_secs(1);
+        assert_eq!(
+            w.tick(&mut rec, m, later, launch),
+            Some("no completed video segments")
+        );
+        assert!(rec.is_none());
+        w.tick(&mut rec, Some(mode(144)), later, launch);
+        assert!(rec.is_some());
+        w.tick(&mut rec, None, later, launch);
+        assert!(rec.is_none());
+    }
+}

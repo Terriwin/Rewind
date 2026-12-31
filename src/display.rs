@@ -1,3 +1,55 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub device: [u16; 32],
+    pub rect: [i32; 4],
+    pub hz: u32,
+    pub rotation: i32,
+}
+pub fn modes() -> [Option<Mode>; 2] {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    unsafe {
+        let Ok(a) = CreateDXGIFactory1::<IDXGIFactory1>().and_then(|f| f.EnumAdapters1(0)) else {
+            return [None; 2];
+        };
+        std::array::from_fn(|i| {
+            let d = a.EnumOutputs(i as u32).and_then(|o| o.GetDesc()).ok()?;
+            if !d.AttachedToDesktop.as_bool() {
+                return None;
+            }
+            let r = d.DesktopCoordinates;
+            let mut dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ok = EnumDisplaySettingsW(
+                windows::core::PCWSTR(d.DeviceName.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            );
+            Some(Mode {
+                device: d.DeviceName,
+                rect: [r.left, r.top, r.right, r.bottom],
+                hz: if ok.as_bool() {
+                    dm.dmDisplayFrequency
+                } else {
+                    0
+                },
+                rotation: d.Rotation.0,
+            })
+        })
+    }
+}
+#[test]
+#[ignore = "Read current Windows display modes"]
+fn modes_live() {
+    let m = modes();
+    assert!(
+        m.iter()
+            .flatten()
+            .any(|d| d.hz > 0 && d.rect[2] > d.rect[0])
+    );
+    assert_eq!(m, modes());
+}
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 #[derive(Debug)]
 pub struct Layout {

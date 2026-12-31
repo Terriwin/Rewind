@@ -34,7 +34,15 @@ impl App {
                     .map(|e| e.state.lock().unwrap().bytes)
                     .unwrap_or_default();
                 let mut live = 0;
-                let mut error = String::new();
+                let mut error = self
+                    .watches
+                    .iter()
+                    .position(|w| w.recovering)
+                    .map(|i| {
+                        let name = &self.layout.names[i];
+                        tr_format!("{name} • восстановление…", "{name} • reconnecting…")
+                    })
+                    .unwrap_or_default();
                 for r in self.rec.iter().flatten() {
                     let (s, b) = r.ring.lock().unwrap().stats();
                     ram += b;
@@ -439,9 +447,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(crate::language::tr("Качество NVENC", "NVENC quality"));
             ui.add(Slider::new(&mut d.qp, 16..=32).text("QP"));
-            ui.weak(crate::language::tr(
-                "Меньше — выше качество",
-                "Lower values give higher quality",
+            ui.separator();
+            ui.label(crate::language::tr("Буфер","Buffer"));
+            ui.add(egui::DragValue::new(&mut d.memory_mib).speed(32).range(512..=16384).suffix(crate::language::tr(" МиБ"," MiB"))).on_hover_text(crate::language::tr(
+                "Общий лимит видео и звука. При заполнении старые фрагменты удаляются. Память FFmpeg и открытого клипа учитывается отдельно.",
+                "Shared live video and audio budget. Oldest segments expire first. FFmpeg and pinned clips use additional memory."
             ));
         });
         ui.horizontal(|ui| {
@@ -474,8 +484,8 @@ impl App {
             });
         }
         ui.weak(crate::language::tr(
-            "Смена экрана, FPS или качества очистит историю.",
-            "Changing displays, FPS or quality clears the buffer.",
+            "Ниже QP — выше качество. Изменение экрана, FPS или QP очистит историю.",
+            "Lower QP improves quality. Changing screens, FPS or QP clears history.",
         ));
         if action(ui, crate::language::tr("Применить", "Apply")) && self.smoke.is_none() {
             if !d.enabled.contains(&true)

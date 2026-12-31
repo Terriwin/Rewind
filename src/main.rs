@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 #[macro_use]
 mod language;
+mod budget;
 mod buffer;
 mod capture;
 mod display;
 mod editor;
+mod health;
+mod journal;
 mod metrics;
 mod mixer;
 mod panel;
@@ -102,6 +105,8 @@ struct Settings {
     english: bool,
     #[serde(default)]
     sound: audio::Config,
+    #[serde(default = "budget::default_mib")]
+    memory_mib: usize,
     enabled: [bool; 2],
     fps: [u32; 2],
     qp: u32,
@@ -113,6 +118,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             english: false,
+            memory_mib: budget::default_mib(),
             enabled: [true, true],
             sound: Default::default(),
             fps: [60, 60],
@@ -131,7 +137,10 @@ impl Settings {
             Err(e) => return Err(e),
         };
         let s: Self = serde_json::from_slice(&data)?;
-        if s.quick > 3 || !s.fps.iter().all(|f| [30, 60].contains(f)) || !(16..=32).contains(&s.qp)
+        if !(512..=16384).contains(&s.memory_mib)
+            || s.quick > 3
+            || !s.fps.iter().all(|f| [30, 60].contains(f))
+            || !(16..=32).contains(&s.qp)
         {
             return Err(std::io::Error::other(crate::language::tr(
                 "Некорректные параметры записи",
@@ -148,6 +157,7 @@ impl Settings {
     }
 }
 enum Event {
+    Health([Option<display::Mode>; 2]),
     HideStartup,
     Show,
     Hot(u32),
@@ -159,6 +169,9 @@ enum Event {
     Thumb(u64, usize, Vec<u8>),
 }
 struct App {
+    watches: [health::Watch; 2],
+    sleep_ticks: u64,
+    monitoring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     benchmark: bool,
     monitor: Option<metrics::Monitor>,
     show_resources: bool,
@@ -345,7 +358,14 @@ impl App {
             });
         }
         let startup_enabled = startup::enabled().unwrap_or(false);
+        let monitoring = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if smoke.is_none() {
+            health::listen(&monitoring, ctx.clone(), tx.clone());
+        }
         let mut a = Self {
+            watches: Default::default(),
+            sleep_ticks: health::sleep_ticks(),
+            monitoring,
             benchmark,
             monitor: None,
             show_resources: false,
@@ -435,8 +455,15 @@ impl App {
         self.follow = true;
         self.rec = Default::default();
         self.engine = None;
-        if !self.benchmark && !self.cfg.paused && self.smoke.is_none() {
-            self.engine = Some(audio::Engine::start(self.cfg.sound.clone()));
+        self.watches = Default::default();
+        self.sleep_ticks = health::sleep_ticks();
+        if self.smoke.is_none() {
+            self.monitoring
+                .store(!self.cfg.paused, std::sync::atomic::Ordering::Release);
+            if !self.cfg.paused {
+                self.health(display::modes());
+            }
+            return;
         }
         if !self.cfg.paused {
             for i in 0..2 {
@@ -670,10 +697,13 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
-            if self.benchmark && !matches!(event, Event::HideStartup | Event::Exit) {
+            if self.benchmark
+                && !matches!(event, Event::HideStartup | Event::Exit | Event::Health(_))
+            {
                 continue;
             }
             match event {
+                Event::Health(modes) => self.health(modes),
                 Event::Hot(id) => {
                     if id == HotKey::new(Some(Modifiers::ALT), Code::Backslash).id() {
                         self.toggle(ctx)
@@ -909,8 +939,10 @@ fn remember_pause() {
 fn language_compatibility() {
     let mut json = serde_json::to_value(Settings::default()).unwrap();
     json.as_object_mut().unwrap().remove("english");
+    json.as_object_mut().unwrap().remove("memory_mib");
     let mut old: Settings = serde_json::from_value(json).unwrap();
     assert!(!old.english);
+    assert_eq!(old.memory_mib, 4096);
     old.english = true;
     old.paused = true;
     let bytes = serde_json::to_vec(&old).unwrap();

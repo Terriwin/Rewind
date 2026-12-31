@@ -94,7 +94,7 @@ impl State {
             .map(|(k, t)| (k.clone(), t.iter().cloned().collect()))
             .collect()
     }
-    fn push(&mut self, name: &str, at: Instant, data: &[i16]) {
+    pub(crate) fn push(&mut self, name: &str, at: Instant, data: &[i16]) {
         let Some((samples, peak)) = crate::pcm::Samples::non_silent(data) else {
             return;
         };
@@ -120,7 +120,15 @@ impl State {
         self.prune_at(Instant::now());
     }
     fn prune_at(&mut self, now: Instant) {
-        let oldest = now - Duration::from_secs(302);
+        self.evict_before(now - Duration::from_secs(302));
+    }
+    pub fn oldest(&self) -> Option<Instant> {
+        self.tracks
+            .values()
+            .filter_map(|t| t.front().map(|p| p.at))
+            .min()
+    }
+    pub fn evict_before(&mut self, oldest: Instant) {
         for t in self.tracks.values_mut() {
             while t.front().is_some_and(|p| p.at < oldest) {
                 let samples = t.pop_front().unwrap().samples;
@@ -139,6 +147,9 @@ pub struct Engine {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Engine {
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(|w| w.is_finished())
+    }
     pub fn start(config: Config) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();

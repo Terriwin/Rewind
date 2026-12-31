@@ -76,6 +76,10 @@ pub struct Recorder {
 }
 impl Recorder {
     #[cfg(test)]
+    pub fn kill_for_test(&mut self) {
+        self.child.kill().unwrap();
+    }
+    #[cfg(test)]
     pub fn pid(&self) -> u32 {
         self.child.id()
     }

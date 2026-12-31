@@ -21,10 +21,22 @@ pub struct Ring {
     full: VecDeque<Segment>,
     building: Vec<u8>,
     bytes: usize,
+    pub(crate) limit: usize,
 }
 #[derive(Default, Clone)]
 pub struct Clip(pub Vec<Segment>);
 impl Ring {
+    pub fn last_complete(&self) -> Option<Instant> {
+        self.full.back().map(|s| s.end)
+    }
+    pub fn oldest_end(&self) -> Option<Instant> {
+        self.full.front().map(|s| s.end)
+    }
+    pub fn evict_through(&mut self, cut: Instant) {
+        while self.oldest_end().is_some_and(|t| t <= cut) {
+            self.bytes -= self.full.pop_front().unwrap().data.len();
+        }
+    }
     pub fn packet(&mut self, p: &[u8], now: Instant) -> io::Result<()> {
         if p.len() != TS || p[0] != 0x47 {
             return Err(io::Error::other("Invalid MPEG-TS packet"));
@@ -37,7 +49,9 @@ impl Ring {
                     data: Arc::from(self.building.as_slice()),
                     end: now,
                 });
-                while self.full.len() > 300 || self.bytes > LIMIT {
+                while self.full.len() > 300
+                    || self.bytes > (if self.limit == 0 { LIMIT } else { self.limit })
+                {
                     self.bytes -= self.full.pop_front().unwrap().data.len();
                 }
             }
