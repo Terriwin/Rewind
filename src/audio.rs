@@ -70,7 +70,7 @@ impl Config {
 #[derive(Clone)]
 pub struct Packet {
     pub at: Instant,
-    pub samples: Arc<[i16]>,
+    pub samples: crate::pcm::Samples,
 }
 pub type Snapshot = BTreeMap<String, Vec<Packet>>;
 #[derive(Default)]
@@ -80,6 +80,7 @@ pub struct State {
     pub levels: BTreeMap<String, (Instant, u16)>,
     tracks: BTreeMap<String, VecDeque<Packet>>,
     pub bytes: usize,
+    pub pcm_bytes: usize,
 }
 impl State {
     #[cfg(test)]
@@ -94,10 +95,9 @@ impl State {
             .collect()
     }
     fn push(&mut self, name: &str, at: Instant, data: &[i16]) {
-        let peak = data.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
-        if peak == 0 {
+        let Some((samples, peak)) = crate::pcm::Samples::non_silent(data) else {
             return;
-        }
+        };
         if !self.levels.contains_key(name) {
             self.levels.insert(name.into(), (at, 0));
         }
@@ -105,14 +105,16 @@ impl State {
         if entry.0.elapsed() > Duration::from_millis(100) || peak > entry.1 {
             *entry = (at, peak)
         }
-        self.bytes += std::mem::size_of_val(data);
+
+        self.bytes += samples.bytes();
+        self.pcm_bytes += std::mem::size_of_val(data);
         if !self.tracks.contains_key(name) {
             self.tracks.insert(name.into(), VecDeque::new());
         }
-        self.tracks.get_mut(name).unwrap().push_back(Packet {
-            at,
-            samples: data.into(),
-        });
+        self.tracks
+            .get_mut(name)
+            .unwrap()
+            .push_back(Packet { at, samples });
     }
     fn prune(&mut self) {
         self.prune_at(Instant::now());
@@ -121,7 +123,9 @@ impl State {
         let oldest = now - Duration::from_secs(302);
         for t in self.tracks.values_mut() {
             while t.front().is_some_and(|p| p.at < oldest) {
-                self.bytes -= t.pop_front().unwrap().samples.len() * 2;
+                let samples = t.pop_front().unwrap().samples;
+                self.bytes -= samples.bytes();
+                self.pcm_bytes -= samples.len() * 2;
             }
         }
         self.tracks.retain(|_, t| !t.is_empty());
@@ -263,7 +267,9 @@ mod tests {
         let pin = s.snapshot();
         s.prune();
         assert_eq!(s.bytes, 0);
-        assert_eq!(&*pin["x"][0].samples, &[12, 12]);
+        let mut decoded = [0; 2];
+        pin["x"][0].samples.mix(&mut decoded, 0);
+        assert_eq!(decoded, [12, 12]);
     }
     #[test]
     #[ignore = "Brief local WASAPI checks. No recordings written."]
@@ -304,9 +310,10 @@ fn old_audio_and_levels_are_released() {
         );
     }
     let pinned = state.snapshot();
-    let weak = Arc::downgrade(&pinned["old-0"][0].samples);
+    let weak = pinned["old-0"][0].samples.weak();
     state.prune();
     assert!(state.levels.is_empty() && state.tracks.is_empty());
+    assert_eq!(state.pcm_bytes, 0);
     assert_eq!(state.bytes, 0);
     assert!(weak.upgrade().is_some());
     drop(pinned);
@@ -332,10 +339,11 @@ fn audio_soak() {
         }
         state.prune_at(time + Duration::from_secs(1));
         let expected = (second + 1).min(302) as usize * 6 * 192000;
-        assert_eq!(state.bytes, expected);
+        assert_eq!(state.pcm_bytes, expected);
+        assert_eq!(state.bytes, expected / 16);
         if second >= 302 && second % 60 == 0 {
             let snapshot = state.snapshot();
-            let oldest = Arc::downgrade(&snapshot["1"][0].samples);
+            let oldest = snapshot["1"][0].samples.weak();
             if let Some((weak, old)) = pinned.take() {
                 let weak: std::sync::Weak<[i16]> = weak;
                 assert_eq!(weak.strong_count(), 1);
@@ -352,6 +360,7 @@ fn audio_soak() {
     );
     drop(pinned);
     state.prune_at(origin + Duration::from_secs(2200));
+    assert_eq!(state.pcm_bytes, 0);
     assert_eq!(state.bytes, 0);
     assert!(state.tracks.is_empty());
 }

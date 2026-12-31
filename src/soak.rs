@@ -1,4 +1,4 @@
-//! Opt-in desktop test. Only CSV counters leave RAM. Only dual_audio_soak opens the configured audio devices.
+//! Opt-in desktop test. Only CSV counters leave RAM. Sound tests use configured devices only when explicitly selected.
 use crate::{capture::Recorder, metrics::Monitor};
 use std::{
     io::Write,
@@ -34,7 +34,7 @@ fn dual_monitor_soak() {
 
 #[test]
 #[ignore = "15 minutes of both desktops and configured audio in RAM, numeric counters only"]
-fn dual_audio_soak() {
+fn live_desktops_with_sound() {
     let settings = crate::Settings::load(&crate::prefs()).unwrap();
     assert!(!settings.paused && settings.enabled == [true, true]);
     capture_soak(Some(settings.sound));
@@ -42,12 +42,12 @@ fn dual_audio_soak() {
 
 fn capture_soak(sound: Option<crate::audio::Config>) {
     let path = if sound.is_some() {
-        "target/dual-audio.csv"
+        "target/dual-packed.csv"
     } else {
         "target/dual-soak.csv"
     };
     let mut file = std::fs::File::create(path).unwrap();
-    writeln!(file,"sec,sec0,sec1,bytes0,bytes1,private_app,private_ff0,private_ff1,handles_app,handles_ff0,handles_ff1,rss_total,vram,cpu,enc,fps0,fps1,drop0,drop1,dup0,dup1,audio,packets,tracks,active,errors").unwrap();
+    writeln!(file,"sec,sec0,sec1,bytes0,bytes1,private_app,private_ff0,private_ff1,handles_app,handles_ff0,handles_ff1,rss_total,vram,cpu,enc,fps0,fps1,drop0,drop1,dup0,dup1,audio,packets,tracks,active,errors,pcm").unwrap();
     let pid = std::process::id();
     let monitor = Monitor::start();
     let before = usage(pid);
@@ -67,7 +67,7 @@ fn capture_soak(sound: Option<crate::audio::Config>) {
         let (p, h) = usage(pid);
         let m = *monitor.latest.lock().unwrap();
         let [l, r] = samples;
-        let (audio, packets, tracks, active, errors) = engine
+        let (audio, packets, tracks, active, errors, pcm) = engine
             .as_ref()
             .map(|e| {
                 let state = e.state.lock().unwrap();
@@ -77,10 +77,11 @@ fn capture_soak(sound: Option<crate::audio::Config>) {
                     state.levels.len(),
                     state.active.len(),
                     state.errors.len(),
+                    state.pcm_bytes,
                 )
             })
             .unwrap_or_default();
-        writeln!(file,"{t},{s0},{s1},{b0},{b1},{p},{p0},{p1},{h},{h0},{h1},{},{:.0},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{audio},{packets},{tracks},{active},{errors}",m.ram,m.vram.unwrap_or_default(),m.cpu.unwrap_or_default(),m.enc.unwrap_or_default(),l.fps,r.fps,l.drops,r.drops,l.duplicates,r.duplicates).unwrap();
+        writeln!(file,"{t},{s0},{s1},{b0},{b1},{p},{p0},{p1},{h},{h0},{h1},{},{:.0},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{audio},{packets},{tracks},{active},{errors},{pcm}",m.ram,m.vram.unwrap_or_default(),m.cpu.unwrap_or_default(),m.enc.unwrap_or_default(),l.fps,r.fps,l.drops,r.drops,l.duplicates,r.duplicates).unwrap();
         file.flush().unwrap();
         for (r, stats) in rec.iter().zip(samples) {
             let error = r.error.lock().unwrap();
@@ -245,4 +246,44 @@ fn restart_soak() {
         println!("cycle {cycle}: {handles} handles, {bytes} private bytes");
         assert!(handles <= *baseline.get_or_insert(handles) + 4);
     }
+}
+
+#[test]
+#[ignore = "11 minutes of configured WASAPI sources in RAM, numeric counters only"]
+fn audio_memory_soak() {
+    let settings = crate::Settings::load(&crate::prefs()).unwrap();
+    assert!(!settings.paused);
+    let mut file = std::fs::File::create("target/audio-memory.csv").unwrap();
+    writeln!(
+        file,
+        "sec,private_app,handles_app,audio,pcm,packets,tracks,active,errors"
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let engine = crate::audio::Engine::start(settings.sound);
+    let start = Instant::now();
+    for i in 1..=132 {
+        let t = i * 5;
+        thread::sleep(Duration::from_secs(t).saturating_sub(start.elapsed()));
+        let (p, h) = usage(pid);
+        let line = {
+            let state = engine.state.lock().unwrap();
+            format!(
+                "{t},{p},{h},{},{},{},{},{},{}",
+                state.bytes,
+                state.pcm_bytes,
+                state.packet_count(),
+                state.levels.len(),
+                state.active.len(),
+                state.errors.len()
+            )
+        };
+        writeln!(file, "{line}").unwrap();
+        if i % 12 == 0 {
+            println!("{line}");
+        }
+    }
+    drop(engine);
+    thread::sleep(Duration::from_secs(2));
+    println!("after {:?}", usage(pid));
 }

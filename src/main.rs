@@ -8,6 +8,7 @@ mod editor;
 mod metrics;
 mod mixer;
 mod panel;
+mod pcm;
 mod startup;
 mod widget;
 use buffer::Clip;

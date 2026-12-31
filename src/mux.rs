@@ -153,8 +153,8 @@ pub fn place(out: &mut [i16], p: &Packet, from: Instant) {
     let i = (offset * 48000.).round() as isize * 2;
     let src = (-i).max(0) as usize;
     let dst = i.max(0) as usize;
-    for (o, s) in out.iter_mut().skip(dst).zip(p.samples.iter().skip(src)) {
-        *o = o.saturating_add(*s);
+    if let Some(output) = out.get_mut(dst..) {
+        p.samples.mix(output, src);
     }
 }
 #[derive(Default)]
