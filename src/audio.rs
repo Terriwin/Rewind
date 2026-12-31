@@ -82,6 +82,10 @@ pub struct State {
     pub bytes: usize,
 }
 impl State {
+    #[cfg(test)]
+    pub(crate) fn packet_count(&self) -> usize {
+        self.tracks.values().map(VecDeque::len).sum()
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.tracks
             .iter()
