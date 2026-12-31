@@ -12,6 +12,7 @@ mod metrics;
 mod mixer;
 mod panel;
 mod pcm;
+mod publication;
 mod startup;
 mod widget;
 use buffer::Clip;
@@ -611,18 +612,28 @@ impl App {
                 .unwrap()
                 .as_millis();
             let run = || -> Result<(), String> {
-                std::fs::create_dir_all(output()).map_err(|e| e.to_string())?;
+                let video: u64 = selected
+                    .iter()
+                    .flat_map(|(_, clip)| &clip.0)
+                    .map(|s| s.data.len() as u64)
+                    .sum();
+                let outputs = if which == 2 { 2 } else { 1 };
+                let lanes = if tracks.is_empty() {
+                    0
+                } else {
+                    usize::from(mix) + usize::from(stems) * tracks.len()
+                };
+                let audio = (end - start).div_ceil(10) as u64 * 24_000 * lanes as u64 * outputs;
+                let mut batch = publication::Batch::new(&output(), id, video + audio)?;
                 if which == 3 {
                     if selected[0].0 != order[0] {
                         selected.swap(0, 1);
                     }
                     let right = selected.pop().unwrap().1;
                     let left = selected.pop().unwrap().1;
-                    return mux::export(
+                    mux::export(
                         left,
-                        &output()
-                            .join(format!("Rewind-{id}-32x9.mp4"))
-                            .to_string_lossy(),
+                        &batch.path(format!("Rewind-{id}-32x9.mp4"))?,
                         &tracks,
                         mix,
                         stems,
@@ -633,13 +644,14 @@ impl App {
                             leading: start % 10,
                             trailing: (10 - end % 10) % 10,
                         },
-                    );
+                    )?;
+                    return batch.publish();
                 }
                 for (i, clip) in selected {
-                    let p = output().join(format!("Rewind-{id}-{}.mp4", i + 1));
+                    let p = batch.path(format!("Rewind-{id}-{}.mp4", i + 1))?;
                     mux::export(
                         clip,
-                        &p.to_string_lossy(),
+                        &p,
                         &tracks,
                         mix,
                         stems,
@@ -652,7 +664,7 @@ impl App {
                         },
                     )?
                 }
-                Ok(())
+                batch.publish()
             };
             let msg = match run() {
                 Ok(()) => tr_format!(
@@ -660,7 +672,10 @@ impl App {
                     "Saved • {}  /  Videos\\Rewind",
                     editor::stamp(end - start)
                 ),
-                Err(e) => e,
+                Err(e) => {
+                    journal::write("export failed");
+                    e
+                }
             };
             post(&c, &t, Event::Done(msg));
         });
