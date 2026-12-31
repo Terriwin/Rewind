@@ -12,6 +12,7 @@ pub struct Watch {
     pub recovering: bool,
     pub disconnected: bool,
     reason: Option<Failure>,
+    route_index: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
@@ -35,9 +36,18 @@ impl Failure {
         .any(|token| l.contains(token))
         {
             Self::Display
-        } else if ["nvenc", "encode session", "encoder", "cuda"]
-            .iter()
-            .any(|token| l.contains(token))
+        } else if [
+            "nvenc",
+            "_amf",
+            "_qsv",
+            "mfx",
+            "onevpl",
+            "encode session",
+            "encoder",
+            "cuda",
+        ]
+        .iter()
+        .any(|token| l.contains(token))
         {
             Self::Encoder
         } else {
@@ -56,8 +66,8 @@ impl Failure {
                 "No frames for 8 seconds. Restarting capture.",
             ),
             Self::Encoder => tr(
-                "Ошибка кодировщика. Проверь кодек, драйвер и свободные сеансы NVENC.",
-                "Encoder failed. Check codec, driver and available NVENC sessions.",
+                "Ошибка кодировщика. Проверь кодек, драйвер и доступность GPU.",
+                "Encoder failed. Check codec, driver and GPU availability.",
             ),
             Self::Display => tr(
                 "DXGI потерял экран. Проверь режим игры и подключение.",
@@ -111,6 +121,7 @@ impl Watch {
         }
         if mode != self.mode {
             self.reason = None;
+            self.route_index = 0;
             let previous = self.mode.take();
             self.mode = mode;
             self.retry = None;
@@ -139,6 +150,9 @@ impl Watch {
             let broken = failure.is_some();
             if broken || now.saturating_duration_since(last.unwrap_or(start)) >= STALL {
                 self.reason = failure.or(Some(Failure::Stalled));
+                if last.is_none() {
+                    self.route_index = self.route_index.wrapping_add(1);
+                }
                 *rec = None;
                 self.failed(now);
                 return Some(if broken {
@@ -238,6 +252,10 @@ impl crate::App {
         if self.cfg.paused || self.smoke.is_some() {
             return;
         }
+        if wake || self.live_layout.modes != modes {
+            self.routes =
+                crate::encoder::routes(self.cfg.options.backend, &crate::encoder::adapters());
+        }
         if self.live_layout.modes != modes {
             self.live_layout = crate::display::layout(modes);
             if self.available == 0 {
@@ -259,15 +277,16 @@ impl crate::App {
             }
             let fps = self.cfg.fps[i];
             let qp = self.cfg.qp;
+            let route = self.routes[self.watches[i].route_index % self.routes.len()];
             if let Some(event) =
                 self.watches[i].tick(&mut self.rec[i], mode, Instant::now(), || {
-                    Recorder::with_rate(
-                        i,
+                    Recorder::routed(
+                        crate::capture::Source::Desktop(i),
                         fps,
                         qp,
-                        false,
                         self.cfg.options.cbr.then_some(self.cfg.options.mbps[i]),
                         self.cfg.options.codec,
+                        route,
                     )
                 })
             {

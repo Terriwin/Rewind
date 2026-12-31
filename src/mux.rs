@@ -261,21 +261,7 @@ fn encode(
         args.extend(["-map".into(), "0:v:0".into()]);
     }
     if wide || precise {
-        args.extend(
-            [
-                "-c:v",
-                clip.codec().encoder(),
-                "-preset",
-                "p4",
-                "-rc",
-                "constqp",
-                "-qp",
-                &clip.codec().qp(edit.qp).to_string(),
-                "-pix_fmt",
-                "yuv420p",
-            ]
-            .map(String::from),
-        );
+        args.extend(clip.backend().args(clip.codec(), edit.qp, None, false));
         if precise {
             args.extend([
                 "-ss".into(),

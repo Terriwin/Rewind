@@ -191,8 +191,17 @@ impl App {
                                     .selectable_label(
                                         self.chosen == i,
                                         format!(
-                                            "{}     •     {} fps",
-                                            self.layout.names[i], self.cfg.fps[i]
+                                            "{}  ·  {} fps  ·  {}",
+                                            self.layout.names[i],
+                                            self.cfg.fps[i],
+                                            self.frozen[i]
+                                                .0
+                                                .first()
+                                                .map(|s| s.backend.label())
+                                                .or_else(|| self.rec[i]
+                                                    .as_ref()
+                                                    .map(|r| r.route.backend.label()))
+                                                .unwrap_or("—")
                                         ),
                                     )
                                     .clicked()

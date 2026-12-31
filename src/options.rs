@@ -5,6 +5,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
+    pub backend: Option<crate::encoder::Backend>,
     pub codec: crate::buffer::Codec,
     pub seconds: usize,
     pub cbr: bool,
@@ -20,6 +21,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             codec: Default::default(),
+            backend: None,
             seconds: 300,
             cbr: false,
             mbps: [20, 20],

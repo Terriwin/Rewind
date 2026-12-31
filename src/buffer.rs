@@ -22,13 +22,6 @@ impl Codec {
             quality
         }
     }
-    pub fn encoder(self) -> &'static str {
-        match self {
-            Self::H264 => "h264_nvenc",
-            Self::Hevc => "hevc_nvenc",
-            Self::Av1 => "av1_nvenc",
-        }
-    }
     pub fn format(self) -> &'static str {
         if self == Self::Av1 { "ivf" } else { "mpegts" }
     }
@@ -49,12 +42,14 @@ const LIMIT: usize = 1536 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Segment {
     pub codec: Codec,
+    pub backend: crate::encoder::Backend,
     pub data: Arc<[u8]>,
     pub end: Instant,
 }
 #[derive(Default)]
 pub struct Ring {
     pub codec: Codec,
+    pub backend: crate::encoder::Backend,
     full: VecDeque<Segment>,
     building: Vec<u8>,
     bytes: usize,
@@ -108,6 +103,7 @@ impl Ring {
         self.full.push_back(Segment {
             data,
             codec: self.codec,
+            backend: self.backend,
             end: now,
         });
         while self.full.len() > self.seconds.unwrap_or(300)
@@ -129,6 +125,9 @@ impl Clip {
     }
     pub fn range(&self, start: usize, end: usize) -> Self {
         Self(self.0[start..end].to_vec())
+    }
+    pub fn backend(&self) -> crate::encoder::Backend {
+        self.0.first().map(|s| s.backend).unwrap_or_default()
     }
     pub fn codec(&self) -> Codec {
         self.0.first().map(|s| s.codec).unwrap_or_default()

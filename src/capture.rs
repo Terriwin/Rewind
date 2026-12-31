@@ -1,4 +1,12 @@
-use crate::buffer::*;
+use crate::{
+    buffer::*,
+    encoder::{Backend, Route},
+};
+pub enum Source {
+    Desktop(usize),
+    Synthetic,
+    SoftwareTest,
+}
 use std::{
     io::{BufRead, BufReader, Read},
     os::windows::process::CommandExt,
@@ -70,6 +78,7 @@ fn progress(stderr: impl Read, stats: Arc<Mutex<Stats>>, fault: Arc<Mutex<String
 }
 pub struct Recorder {
     pub stats: Arc<Mutex<Stats>>,
+    pub route: Route,
     child: Child,
     pub ring: Arc<Mutex<Ring>>,
     reader: Option<thread::JoinHandle<()>>,
@@ -96,15 +105,32 @@ impl Recorder {
         mbps: Option<u32>,
         codec: Codec,
     ) -> Result<Self, String> {
-        let input = if synthetic {
-            format!("testsrc2=size=480x270:rate={fps}")
+        let source = if synthetic && codec == Codec::H264 {
+            Source::SoftwareTest
+        } else if synthetic {
+            Source::Synthetic
         } else {
-            format!("ddagrab=output_idx={index}:framerate={fps}")
+            Source::Desktop(index)
         };
+        let route = crate::encoder::routes(None, &crate::encoder::adapters())[0];
+        Self::routed(source, fps, qp, mbps, codec, route)
+    }
+    pub fn routed(
+        source: Source,
+        fps: u32,
+        qp: u32,
+        mbps: Option<u32>,
+        codec: Codec,
+        route: Route,
+    ) -> Result<Self, String> {
         let mut c = ff();
-        if synthetic {
-            c.arg("-re");
-        }
+        let input = match source {
+            Source::Desktop(index) => format!("ddagrab=output_idx={index}:framerate={fps}"),
+            _ => {
+                c.arg("-re");
+                format!("testsrc2=size=480x270:rate={fps}")
+            }
+        };
         c.args([
             "-nostats",
             "-stats_period",
@@ -116,46 +142,35 @@ impl Recorder {
             "-i",
             &input,
             "-an",
-            "-c:v",
-            if synthetic && codec == Codec::H264 {
-                "libx264"
-            } else {
-                codec.encoder()
-            },
         ]);
-        if synthetic && codec == Codec::H264 {
-            c.args(["-preset", "ultrafast", "-sc_threshold", "0"]);
-        } else {
+        if matches!(source, Source::SoftwareTest) {
             c.args([
+                "-c:v",
+                "libx264",
                 "-preset",
-                "p4",
-                "-tune",
-                "ll",
-                "-no-scenecut",
+                "ultrafast",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-forced-idr",
                 "1",
-                "-delay",
-                "1",
-                "-surfaces",
-                "4",
             ]);
-            if let Some(rate) = mbps {
-                let b = format!("{rate}M");
-                c.args(["-rc", "cbr", "-b:v", &b, "-maxrate", &b, "-bufsize", &b]);
-            } else {
-                c.args(["-rc", "constqp", "-qp", &codec.qp(qp).to_string()]);
+        } else {
+            if matches!(source, Source::Desktop(_)) && route.download {
+                c.args(["-vf", "hwdownload,format=bgra,format=nv12"]);
+            } else if matches!(source, Source::Synthetic) {
+                c.args(["-pix_fmt", "nv12"]);
             }
+            c.args(route.backend.args(codec, qp, mbps, true));
         }
         c.args([
             "-r",
             &fps.to_string(),
             "-fps_mode",
             "cfr",
-            "-bf",
-            "0",
             "-g",
             &fps.to_string(),
-            "-forced-idr",
-            "1",
             "-force_key_frames",
             "expr:gte(t,n_forced*1)",
             "-f",
@@ -181,7 +196,11 @@ impl Recorder {
         let mut stream = BufReader::with_capacity(TS * 256, child.stdout.take().unwrap());
         let stderr = child.stderr.take().unwrap();
         let ring = Arc::new(Mutex::new(Ring::default()));
-        ring.lock().unwrap().codec = codec;
+        {
+            let mut r = ring.lock().unwrap();
+            r.codec = codec;
+            r.backend = route.backend;
+        }
         let shared = ring.clone();
         let error = Arc::new(Mutex::new(String::new()));
         let fault = error.clone();
@@ -204,6 +223,7 @@ impl Recorder {
             }
         });
         Ok(Self {
+            route,
             stats,
             child,
             ring,
@@ -396,7 +416,7 @@ fn live_cbr() {
     assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
 }
 
-// NVENC emits a closed GOP each second, with no reordered frames. Never hold
+// Capture requests a closed GOP each second, with no reordered frames. Never hold
 // the history lock during pipe I/O. Reject broken framing before allocating.
 fn drain_ivf(stream: &mut impl Read, shared: &Mutex<Ring>, fps: u32) -> std::io::Result<()> {
     use std::io::Error;
@@ -464,7 +484,7 @@ fn dual_codecs() {
 }
 
 // Probe a real hardware session, not the list of encoders compiled into FFmpeg.
-pub fn available(codec: Codec) -> bool {
+pub fn available(backend: Backend, codec: Codec, mbps: Option<u32>) -> bool {
     use std::time::Duration;
     let Ok(mut child) = ff()
         .args([
@@ -474,16 +494,15 @@ pub fn available(codec: Codec) -> bool {
             "color=size=640x360:rate=30",
             "-frames:v",
             "2",
-            "-c:v",
-            codec.encoder(),
-            "-bf",
-            "0",
-            "-tune",
-            "ll",
-            "-surfaces",
-            "4",
-            "-delay",
-            "1",
+            "-pix_fmt",
+            "nv12",
+        ])
+        .args(backend.args(codec, 21, mbps, true))
+        .args([
+            "-g",
+            "30",
+            "-force_key_frames",
+            "expr:gte(t,n_forced*1)",
             "-f",
             codec.format(),
             "pipe:1",
@@ -515,7 +534,7 @@ pub fn available(codec: Codec) -> bool {
 #[ignore = "Probe the three hardware encoders on an AV1-capable NVIDIA GPU"]
 fn all_encoders() {
     for codec in Codec::ALL {
-        assert!(available(codec), "{codec:?}");
+        assert!(available(Backend::Nvenc, codec, None), "{codec:?}");
     }
 }
 

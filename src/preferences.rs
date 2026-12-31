@@ -4,6 +4,7 @@ use crate::{
     bridge::{self, Reply, Request},
     buffer::Codec,
     compat::Report,
+    encoder::{self, Backend},
     language::{self, tr},
     options::Stamp,
 };
@@ -56,17 +57,26 @@ pub fn run() -> eframe::Result {
             });
             let (sender, probes) = mpsc::channel();
             let wake = cc.egui_ctx.clone();
+            let start_mode = cfg.options.cbr;
             thread::spawn(move || {
-                for (i, codec) in Codec::ALL.into_iter().enumerate() {
-                    if sender.send((i, crate::capture::available(codec))).is_err() {
-                        break;
+                let devices = encoder::adapters();
+                let unknown = devices.iter().all(Option::is_none);
+                for cbr in [start_mode, !start_mode] {
+                    for backend in Backend::ALL {
+                        for codec in Codec::ALL {
+                            let ok = (unknown || devices.contains(&Some(backend)))
+                                && crate::capture::available(backend, codec, cbr.then_some(12));
+                            if sender.send((cbr, backend, codec, ok)).is_err() {
+                                return;
+                            }
+                            wake.request_repaint();
+                        }
                     }
-                    wake.request_repaint();
                 }
             });
             let mut window = Preferences {
                 probes,
-                available: [None; 3],
+                available: Support::default(),
                 writer: Box::new(io::stdout()),
                 current: *cfg.clone(),
                 draft: *cfg,
@@ -93,13 +103,32 @@ pub fn run() -> eframe::Result {
     )
 }
 
+#[derive(Default)]
+struct Support([[[Option<bool>; 3]; 3]; 2]);
+impl Support {
+    fn codecs(&self, cbr: bool, backend: Option<Backend>) -> [Option<bool>; 3] {
+        let table = &self.0[cbr as usize];
+        if let Some(b) = backend {
+            return table[b as usize];
+        }
+        std::array::from_fn(|i| {
+            if table.iter().any(|r| r[i] == Some(true)) {
+                Some(true)
+            } else if table.iter().any(|r| r[i].is_none()) {
+                None
+            } else {
+                Some(false)
+            }
+        })
+    }
+}
 type Devices = Vec<(String, String)>;
 struct Preferences {
     report: Option<Report>,
     pending: Option<mpsc::Receiver<Report>>,
     inputs: Option<mpsc::Receiver<Option<Devices>>>,
-    probes: mpsc::Receiver<(usize, bool)>,
-    available: [Option<bool>; 3],
+    probes: mpsc::Receiver<(bool, Backend, Codec, bool)>,
+    available: Support,
     writer: Box<dyn io::Write>,
     current: Settings,
     draft: Settings,
@@ -309,7 +338,28 @@ impl Preferences {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.add_sized([120., 28.], egui::Label::new("NVENC"));
+                let auto = tr("Авто", "Auto");
+                egui::ComboBox::from_id_salt("encoder")
+                    .width(120.)
+                    .selected_text(cfg.options.backend.map(Backend::label).unwrap_or(auto))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut cfg.options.backend, None, auto);
+                        for b in Backend::ALL {
+                            let codecs = self.available.codecs(cfg.options.cbr, Some(b));
+                            ui.add_enabled_ui(codecs.contains(&Some(true)), |ui| {
+                                ui.selectable_value(&mut cfg.options.backend, Some(b), b.label())
+                                    .on_disabled_hover_text(tr(
+                                        "Нет доступных кодеков в этом режиме",
+                                        "No available codecs in this mode",
+                                    ));
+                            });
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr(
+                        "Аппаратный кодировщик. Авто начинает с адаптера экрана.",
+                        "Hardware encoder. Auto starts with the display adapter.",
+                    ));
 
                 ui.selectable_value(&mut cfg.options.cbr, false, tr("Качество", "Quality"));
                 ui.selectable_value(&mut cfg.options.cbr, true, tr("Битрейт", "Bitrate"));
@@ -322,7 +372,11 @@ impl Preferences {
             } else {
                 ui.horizontal(|ui| {
                     ui.add(egui::Slider::new(&mut cfg.qp, 16..=32).text(tr("Уровень", "Level")));
-                    ui.weak(format!("QP {}", cfg.options.codec.qp(cfg.qp)));
+                    if cfg.options.backend == Some(Backend::Qsv) {
+                        ui.weak(format!("ICQ {}", cfg.qp));
+                    } else if cfg.options.backend.is_some() {
+                        ui.weak(format!("QP {}", cfg.options.codec.qp(cfg.qp)));
+                    }
                     for (n, title) in [
                         (28, tr("Эконом", "Small")),
                         (21, tr("Баланс", "Balanced")),
@@ -334,13 +388,14 @@ impl Preferences {
             }
             ui.horizontal(|ui| {
                 ui.add_sized([120., 28.], egui::Label::new(tr("Кодек", "Codec")));
-                for (codec, status) in Codec::ALL.into_iter().zip(self.available) {
+                let available = self.available.codecs(cfg.options.cbr, cfg.options.backend);
+                for (codec, status) in Codec::ALL.into_iter().zip(available) {
                     let hint = if status.is_none() {
-                        tr("Проверяем NVENC…", "Checking NVENC…")
+                        tr("Проверяем GPU…", "Checking GPU…")
                     } else {
                         tr(
-                            "Проверь драйвер и свободные сеансы NVENC.",
-                            "Check driver and free NVENC sessions.",
+                            "Проверь драйвер и свободные сеансы GPU.",
+                            "Check driver and free GPU sessions.",
                         )
                     };
                     ui.add_enabled_ui(status == Some(true), |ui| {
@@ -348,9 +403,9 @@ impl Preferences {
                             .on_disabled_hover_text(hint);
                     });
                 }
-                if self.available.contains(&None) {
+                if available.contains(&None) {
                     ui.spinner();
-                } else if self.available[cfg.options.codec as usize] == Some(false) {
+                } else if available[cfg.options.codec as usize] == Some(false) {
                     ui.colored_label(C::LIGHT_YELLOW, tr("Недоступен", "Unavailable"));
                 }
             });
@@ -773,8 +828,8 @@ impl Preferences {
             ui.ctx()
                 .request_repaint_after(self.refresh_at.saturating_duration_since(now));
         }
-        for (i, ok) in self.probes.try_iter() {
-            self.available[i] = Some(ok);
+        for (cbr, backend, codec, ok) in self.probes.try_iter() {
+            self.available.0[cbr as usize][backend as usize][codec as usize] = Some(ok);
         }
         let ctx = ui.ctx().clone();
         let pages = [
@@ -833,8 +888,13 @@ impl Preferences {
                         .add_enabled(
                             !self.waiting
                                 && dirty
-                                && (self.current.options.codec == self.draft.options.codec
-                                    || self.available[self.draft.options.codec as usize]
+                                && ((self.current.options.codec == self.draft.options.codec
+                                    && self.current.options.backend == self.draft.options.backend
+                                    && self.current.options.cbr == self.draft.options.cbr)
+                                    || self.available.codecs(
+                                        self.draft.options.cbr,
+                                        self.draft.options.backend,
+                                    )[self.draft.options.codec as usize]
                                         == Some(true)),
                             Button::new(
                                 RichText::new(tr("Применить", "Apply")).color(C::from_gray(21)),
@@ -931,7 +991,7 @@ mod tests {
             shared: false,
             rx: mpsc::channel().1,
             probes: mpsc::channel().1,
-            available: [Some(true); 3],
+            available: Support([[[Some(true); 3]; 3]; 2]),
             page: 0,
             waiting: false,
             reset: false,
@@ -976,10 +1036,12 @@ mod tests {
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
-        app.available[2] = Some(false);
+        for b in &mut app.available.0[0] {
+            b[2] = Some(false);
+        }
         click(&mut app, 525., 295.);
         assert_eq!(app.draft.options.codec, Codec::H264);
-        app.available[2] = Some(true);
+        app.available.0[0][Backend::Qsv as usize][2] = Some(true);
         click(&mut app, 525., 295.);
         assert_eq!(app.draft.options.codec, Codec::Av1);
         click(&mut app, 476., 210.);
