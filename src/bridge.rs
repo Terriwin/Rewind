@@ -341,6 +341,17 @@ fn profile_apply() {
                     && Settings::load(&crate::prefs())? == next
             );
 
+            app.visible = false;
+            app.cfg.options.notify = false;
+            app.save(&cc.egui_ctx, true);
+            assert!(
+                !app.busy
+                    && app.status
+                        == tr(
+                            "Откат не сохранён. Запись на паузе",
+                            "Replay not saved. Recording paused"
+                        )
+            );
             // Return before entering the event loop so no UI or capture is started.
             Err(std::io::Error::other("profile checks completed").into())
         }),

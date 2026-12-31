@@ -603,11 +603,27 @@ impl App {
             clips[which].0.len()
         };
         if n == 0 {
-            self.status = crate::language::tr(
-                "Нет записи с выбранного экрана",
-                "No recording for the selected screen",
-            )
+            self.status = if self.cfg.paused {
+                crate::language::tr(
+                    "Откат не сохранён. Запись на паузе",
+                    "Replay not saved. Recording paused",
+                )
+            } else {
+                crate::language::tr(
+                    "Нет записи с выбранного экрана",
+                    "No recording for the selected screen",
+                )
+            }
             .into();
+            if quick && !self.visible {
+                notify::show(
+                    self.hwnd,
+                    "Rewind",
+                    &self.status,
+                    false,
+                    self.cfg.options.notify,
+                );
+            }
             return;
         }
         let (start, end) = if quick {
