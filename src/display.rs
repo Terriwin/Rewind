@@ -17,20 +17,28 @@ impl Mode {
     }
 }
 pub fn modes() -> [Option<Mode>; 2] {
+    try_modes().unwrap_or_default()
+}
+// A failed DXGI query is different from a successful poll with no outputs.
+pub fn try_modes() -> windows::core::Result<[Option<Mode>; 2]> {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     unsafe {
-        let Ok(a) = CreateDXGIFactory1::<IDXGIFactory1>().and_then(|f| f.EnumAdapters1(0)) else {
-            return [None; 2];
-        };
-        std::array::from_fn(|i| {
+        let a = CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?;
+        let query = |i| -> windows::core::Result<Option<Mode>> {
             use windows::{
                 Win32::Graphics::Dxgi::{Common::*, IDXGIOutput6},
                 core::Interface,
             };
-            let output = a.EnumOutputs(i as u32).ok()?;
-            let d = output.GetDesc().ok()?;
+            let output = match a.EnumOutputs(i) {
+                Ok(o) => o,
+                Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            let d = output.GetDesc()?;
             if !d.AttachedToDesktop.as_bool() {
-                return None;
+                return Ok(None);
             }
             let r = d.DesktopCoordinates;
             let mut dm = DEVMODEW {
@@ -42,7 +50,7 @@ pub fn modes() -> [Option<Mode>; 2] {
                 ENUM_CURRENT_SETTINGS,
                 &mut dm,
             );
-            Some(Mode {
+            Ok(Some(Mode {
                 device: d.DeviceName,
                 rect: [r.left, r.top, r.right, r.bottom],
                 hz: if ok.as_bool() {
@@ -56,8 +64,9 @@ pub fn modes() -> [Option<Mode>; 2] {
                     .and_then(|o| o.GetDesc1())
                     .ok()
                     .map(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
-            })
-        })
+            }))
+        };
+        Ok([query(0)?, query(1)?])
     }
 }
 #[test]

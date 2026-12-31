@@ -440,6 +440,8 @@ impl Preferences {
                 let default = tr("По умолчанию в Windows", "Windows default");
                 let title = if id.is_empty() {
                     default
+                } else if self.inputs.is_some() {
+                    tr("Поиск микрофонов…", "Checking microphones…")
                 } else {
                     self.mics
                         .iter()
@@ -763,7 +765,9 @@ impl Preferences {
         if self.page == 0 || self.page == 2 {
             let now = std::time::Instant::now();
             if now >= self.refresh_at {
-                self.layout = crate::display::detect();
+                if let Ok(modes) = crate::display::try_modes() {
+                    self.layout = crate::display::layout(modes);
+                }
                 self.refresh_at = now + std::time::Duration::from_secs(2);
             }
             ui.ctx()

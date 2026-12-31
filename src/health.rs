@@ -202,6 +202,7 @@ pub fn listen(
 ) {
     let weak = std::sync::Arc::downgrade(enabled);
     std::thread::spawn(move || {
+        let mut failed = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(flag) = weak.upgrade() else {
@@ -210,10 +211,19 @@ pub fn listen(
             if !flag.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            if tx
-                .send(crate::Event::Health(crate::display::modes()))
-                .is_err()
-            {
+            let modes = match crate::display::try_modes() {
+                Ok(modes) => {
+                    failed = false;
+                    modes
+                }
+                Err(_) if !failed => {
+                    failed = true;
+                    crate::journal::write("DXGI unavailable, retrying display query");
+                    continue;
+                }
+                Err(_) => [None; 2],
+            };
+            if tx.send(crate::Event::Health(modes)).is_err() {
                 break;
             }
             ctx.request_repaint();

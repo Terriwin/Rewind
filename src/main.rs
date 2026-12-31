@@ -178,6 +178,47 @@ enum Event {
     PreferencesClosed(u32),
     Thumb(u64, usize, Vec<u8>),
 }
+// Single-display quick saves must not wait for, trim to, or pin the other ring.
+fn capture_snapshot(which: usize, mut get: impl FnMut(usize) -> Clip) -> [Clip; 2] {
+    if which < 2 {
+        let mut clips = [Clip::default(), Clip::default()];
+        clips[which] = get(which);
+        return clips;
+    }
+    let mut clips = [get(0), get(1)];
+    if let Some(cut) = clips.iter().filter_map(|c| c.0.last().map(|s| s.end)).min() {
+        for c in &mut clips {
+            c.align(cut)
+        }
+    }
+    clips
+}
+#[test]
+fn independent_quick_save() {
+    let now = Instant::now();
+    let get = |i: usize| {
+        Clip(
+            (1..=if i == 0 { 5 } else { 2 })
+                .map(|sec| buffer::Segment {
+                    codec: Default::default(),
+                    data: std::sync::Arc::from([1u8]),
+                    end: now + Duration::from_secs(sec),
+                })
+                .collect(),
+        )
+    };
+    for screen in 0..2 {
+        let one = capture_snapshot(screen, |i| {
+            assert_eq!(i, screen);
+            get(i)
+        });
+        assert_eq!(one[screen].0.len(), get(screen).0.len());
+        assert!(one[1 - screen].0.is_empty());
+    }
+    for choice in [2, 3] {
+        assert_eq!(capture_snapshot(choice, get).map(|c| c.0.len()), [2, 2]);
+    }
+}
 struct App {
     watches: [health::Watch; 2],
     sleep_ticks: u64,
@@ -530,26 +571,20 @@ impl App {
             self.status = e.to_string()
         }
     }
-    fn snapshot(&self) -> [Clip; 2] {
-        let mut clips = std::array::from_fn(|i| {
+    fn snapshot(&self, which: usize) -> [Clip; 2] {
+        capture_snapshot(which, |i| {
             self.rec[i]
                 .as_ref()
                 .filter(|r| r.error.lock().unwrap().is_empty())
                 .map(Recorder::clip)
                 .unwrap_or_default()
-        });
-        if let Some(cut) = clips.iter().filter_map(|c| c.0.last().map(|s| s.end)).min() {
-            for c in &mut clips {
-                c.align(cut)
-            }
-        }
-        clips
+        })
     }
     fn freeze(&mut self) {
         self.clear();
         self.tail = false;
         self.layout = display::layout(self.live_layout.modes);
-        self.frozen = self.snapshot();
+        self.frozen = self.snapshot(2);
         self.pinned = self.live_audio();
         self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
         let p = self.layout.primary;
@@ -598,7 +633,7 @@ impl App {
             return;
         }
         let (clips, which) = if quick {
-            (self.snapshot(), self.cfg.quick)
+            (self.snapshot(self.cfg.quick), self.cfg.quick)
         } else {
             (self.frozen.clone(), self.chosen)
         };
