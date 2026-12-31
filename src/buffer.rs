@@ -8,6 +8,8 @@ use std::{
 // FFmpeg emits a PAT before every IDR. A segment begins with the transport
 // headers, so a snapshot can be fed directly to a fresh demuxer.
 pub const TS: usize = 188;
+// Keep scratch space for the next GOP, but release atypically large bursts.
+const MAX_SCRATCH: usize = 2 * 1024 * 1024;
 const LIMIT: usize = 1536 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Segment {
@@ -32,14 +34,16 @@ impl Ring {
             if self.building.len() > TS {
                 self.bytes += self.building.len();
                 self.full.push_back(Segment {
-                    data: std::mem::take(&mut self.building).into(),
+                    data: Arc::from(self.building.as_slice()),
                     end: now,
                 });
                 while self.full.len() > 300 || self.bytes > LIMIT {
                     self.bytes -= self.full.pop_front().unwrap().data.len();
                 }
-            } else {
-                self.building.clear()
+            }
+            self.building.clear();
+            if self.building.capacity() > MAX_SCRATCH {
+                self.building = Vec::new();
             }
         }
         if self.building.len() > 64 * 1024 * 1024 {
@@ -75,6 +79,32 @@ impl Clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_scratch_without_retaining_bursts() {
+        let mut r = Ring::default();
+        let now = Instant::now();
+        let mut packet = [0; TS];
+        packet[0] = 0x47;
+        packet[1] = 0x40;
+        for count in [128, 128, MAX_SCRATCH / TS + 1] {
+            let capacity = r.building.capacity();
+            for n in 0..count {
+                if n == 1 && capacity > 0 {
+                    assert_eq!(r.building.capacity(), capacity);
+                }
+                packet[2] = u8::from(n != 0);
+                r.packet(&packet, now).unwrap();
+            }
+            if count == 128 {
+                assert!(r.building.capacity() >= 128 * TS);
+            }
+        }
+        packet[2] = 0;
+        r.packet(&packet, now).unwrap();
+        assert_eq!(r.full.len(), 3);
+        assert!(r.building.capacity() <= MAX_SCRATCH);
+        assert!(r.full.back().unwrap().data.len() > MAX_SCRATCH);
+    }
     #[test]
     fn bounded_and_pinned() {
         let mut r = Ring::default();
