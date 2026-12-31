@@ -224,7 +224,14 @@ fn attempt(
                         && p.at + Duration::from_secs_f64(p.samples.len() as f64 / 96000.) > start
                 })
                 .collect();
-            (!frames.is_empty()).then_some((name, frames))
+            // A track nobody can hear is left out of the file.
+            let part = |tenths: usize| Duration::from_millis(tenths as u64 * 100);
+            crate::audio::audible(
+                &frames,
+                start + part(edit.leading),
+                end - part(edit.trailing),
+            )
+            .then_some((name, frames))
         })
         .collect();
     let precise = edit.leading + edit.trailing > 0;
@@ -528,6 +535,20 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         tracks.remove("Discord");
+        // An open but silent source, and one heard only outside of the clip.
+        let first = clip.0[0].end - Duration::from_secs(1);
+        for (name, at, level) in [
+            ("Muted", first, 3),
+            ("Later", clip.0[1].end + Duration::from_secs(1), 9000),
+        ] {
+            tracks.insert(
+                name.into(),
+                vec![Packet {
+                    at,
+                    samples: vec![level; 96000].into(),
+                }],
+            );
+        }
         for (mix, stems, labels) in [
             (true, false, "Общий микс"),
             (false, true, "Game"),

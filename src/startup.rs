@@ -112,8 +112,16 @@ pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+// A separate name lets a test copy run beside the player's own Rewind.
+fn instance() -> Vec<u16> {
+    let suffix = std::env::var("REWIND_INSTANCE").unwrap_or_default();
+    format!("Local\\Rewind.Overlay.4089ce11{suffix}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
 pub fn single(tray: bool) -> io::Result<bool> {
-    let h = unsafe { CreateEventW(null(), 0, 0, w!("Local\\Rewind.Overlay.4089ce11")) };
+    let h = unsafe { CreateEventW(null(), 0, 0, instance().as_ptr()) };
     if h.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -131,7 +139,7 @@ pub fn single(tray: bool) -> io::Result<bool> {
 }
 pub fn listen(ctx: eframe::egui::Context, tx: Sender<crate::Event>) {
     std::thread::spawn(move || unsafe {
-        let h = OpenEventW(0x00100000, 0, w!("Local\\Rewind.Overlay.4089ce11"));
+        let h = OpenEventW(0x00100000, 0, instance().as_ptr());
         if h.is_null() {
             return;
         }

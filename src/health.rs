@@ -274,13 +274,21 @@ impl crate::App {
         let ticks = sleep_ticks();
         let wake = resumed(self.sleep_ticks, ticks);
         self.sleep_ticks = ticks;
+        // An edit left behind must not pin old history forever.
+        if self
+            .hidden_at
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(120))
+        {
+            self.hidden_at = None;
+            self.close_trim();
+        }
         if self.cfg.paused || self.smoke.is_some() || self.exit != crate::Exit::No {
             return;
         }
 
         if self.live_layout.modes != modes {
             self.live_layout = crate::display::layout(modes);
-            if self.available == 0 {
+            if !self.editor.open {
                 self.layout = crate::display::layout(modes);
             }
         }

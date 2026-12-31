@@ -12,11 +12,21 @@ pub struct Options {
     pub mbps: [u32; 2],
     pub folder: String,
     pub template: String,
+    /// Put clips into a folder named after the game.
+    pub by_game: bool,
+    /// Seconds written by the save key and the panel.
+    pub last: usize,
+    /// Begin recording at launch even if replays were off before.
+    pub record_on_start: bool,
     pub notify: bool,
     pub chime: bool,
     pub mic_key: String,
     pub menu_key: String,
 }
+pub const TEMPLATE: &str = "{game} {date} {time}";
+// The default before clips were named after games.
+pub const OLD_TEMPLATE: &str = "Rewind-{date}_{time}-{screen}";
+pub const LENGTHS: [usize; 5] = [15, 30, 60, 180, 300];
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -26,7 +36,10 @@ impl Default for Options {
             cbr: false,
             mbps: [20, 20],
             folder: String::new(),
-            template: "Rewind-{date}_{time}-{screen}".into(),
+            template: TEMPLATE.into(),
+            by_game: true,
+            last: 30,
+            record_on_start: true,
             notify: true,
             chime: false,
             mic_key: String::new(),
@@ -42,8 +55,26 @@ impl Options {
             PathBuf::from(self.folder.trim())
         }
     }
+    /// Where a clip of this moment goes.
+    pub fn target(&self, stamp: &Stamp) -> PathBuf {
+        if self.by_game && !stamp.game.is_empty() {
+            self.folder().join(&stamp.game)
+        } else {
+            self.folder()
+        }
+    }
+    /// The five lengths of the panel. A longer history replaces the last one.
+    pub fn lengths(&self) -> [usize; 5] {
+        let mut all = LENGTHS;
+        if self.seconds > 300 {
+            all[4] = self.seconds;
+        }
+        all
+    }
     pub fn validate(&self) -> Result<(), String> {
-        if !(30..=1200).contains(&self.seconds) || self.mbps.iter().any(|b| !(1..=200).contains(b))
+        if !(30..=1200).contains(&self.seconds)
+            || !(1..=1200).contains(&self.last)
+            || self.mbps.iter().any(|b| !(1..=200).contains(b))
         {
             return Err(tr(
                 "Проверь длительность и битрейт",
@@ -59,7 +90,8 @@ impl Options {
             )
             .into());
         }
-        self.filename(&Stamp::now(), "32x9", 0).map(|_| ())
+        self.filename(&Stamp::now(crate::game::desktop()), "32x9", 0)
+            .map(|_| ())
     }
     pub fn filename(&self, stamp: &Stamp, screen: &str, seq: u32) -> Result<String, String> {
         let mut stem = self.template.trim().to_owned();
@@ -75,13 +107,14 @@ impl Options {
             return Err(tr("Недопустимое имя файла", "Invalid filename").into());
         }
         stem = stem
+            .replace("{game}", &stamp.game)
             .replace("{date}", &stamp.date)
             .replace("{time}", &stamp.time)
             .replace("{screen}", screen);
         if stem.contains(['{', '}']) {
             return Err(tr(
-                "Допустимы {date}, {time}, {screen}",
-                "Use {date}, {time}, {screen}",
+                "Допустимы {game}, {date}, {time}, {screen}",
+                "Use {game}, {date}, {time}, {screen}",
             )
             .into());
         }
@@ -111,7 +144,7 @@ impl Options {
         Ok(format!("{stem}.mp4"))
     }
     pub fn available(&self, stamp: &Stamp, screen: &str, pair: bool) -> Result<String, String> {
-        let dir = self.folder();
+        let dir = self.target(stamp);
         for n in 0..10000 {
             let mut file = self.filename(stamp, screen, n)?;
             if pair && !self.template.contains("{screen}") {
@@ -129,17 +162,23 @@ impl Options {
         .into())
     }
 }
+#[derive(Clone)]
 pub struct Stamp {
+    game: String,
     date: String,
     time: String,
 }
 impl Stamp {
-    pub fn now() -> Self {
+    pub fn game(&self) -> &str {
+        &self.game
+    }
+    pub fn now(game: String) -> Self {
         let mut s = Default::default();
         unsafe {
             GetLocalTime(&mut s);
         }
         Self {
+            game: crate::game::clean(&game),
             date: format!("{:04}-{:02}-{:02}", s.wYear, s.wMonth, s.wDay),
             time: format!("{:02}-{:02}-{:02}", s.wHour, s.wMinute, s.wSecond),
         }
@@ -151,10 +190,16 @@ mod tests {
     #[test]
     fn filenames() {
         let stamp = Stamp {
+            game: "Veloren".into(),
             date: "2026-03-08".into(),
             time: "20-51-35".into(),
         };
         let mut o = Options::default();
+        assert_eq!(
+            o.filename(&stamp, "2", 0).unwrap(),
+            "Veloren 2026-03-08 20-51-35.mp4"
+        );
+        o.template = OLD_TEMPLATE.into();
         assert_eq!(
             o.filename(&stamp, "2", 0).unwrap(),
             "Rewind-2026-03-08_20-51-35-2.mp4"
@@ -176,6 +221,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rewind-names-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         o.folder = dir.to_string_lossy().into();
+        assert_eq!(o.target(&stamp), dir.join("Veloren"));
+        o.by_game = false;
         o.template = "Клип.mp4".into();
         std::fs::write(dir.join("Клип.mp4"), []).unwrap();
         assert_eq!(o.available(&stamp, "2", false).unwrap(), "Клип-1.mp4");

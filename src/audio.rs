@@ -74,6 +74,18 @@ pub struct Packet {
     pub at: Instant,
     pub samples: crate::pcm::Samples,
 }
+// About -60 dBFS. Conversion noise and muted inputs stay below, speech and music do not.
+const AUDIBLE: u16 = 32;
+/// Whether a listener would hear anything between two moments. Packets are in time order.
+pub fn audible(packets: &[Packet], from: Instant, to: Instant) -> bool {
+    let first = packets.partition_point(|p| {
+        p.at + Duration::from_secs_f64(p.samples.len() as f64 / 96000.) <= from
+    });
+    packets[first..]
+        .iter()
+        .take_while(|p| p.at < to)
+        .any(|p| p.samples.peak() > AUDIBLE)
+}
 pub type Snapshot = BTreeMap<String, Vec<Packet>>;
 #[derive(Default)]
 pub struct State {
@@ -84,6 +96,8 @@ pub struct State {
     pub bytes: usize,
     pub pcm_bytes: usize,
     pub seconds: Option<usize>,
+    // Since when the open microphone has delivered only digital silence.
+    pub mic_quiet: Option<Instant>,
 }
 impl State {
     #[cfg(test)]
@@ -101,6 +115,9 @@ impl State {
         let Some((samples, peak)) = crate::pcm::Samples::non_silent(data) else {
             return;
         };
+        if name == MIC_NAME {
+            self.mic_quiet = Some(at);
+        }
         if !self.levels.contains_key(name) {
             self.levels.insert(name.into(), (at, 0));
         }
@@ -293,6 +310,11 @@ fn run(
                 });
             }
             let mut state = shared.lock().unwrap();
+            if !streams.contains_key(&MIC) {
+                state.mic_quiet = None;
+            } else if state.mic_quiet.is_none() {
+                state.mic_quiet = Some(Instant::now());
+            }
             state.active = sources.into_values().collect();
             state.errors = errors;
             state.prune();
@@ -394,6 +416,24 @@ mod tests {
         assert!(s.active.contains(SYSTEM_NAME));
         assert!(s.errors.is_empty(), "{:?}", s.errors.values());
     }
+}
+#[test]
+fn only_audible_sources_count() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let packet = |ms, level: i16| Packet {
+        at: at(ms),
+        samples: vec![level; 960].into(),
+    };
+    let list = [
+        packet(0, 1),
+        packet(10, -20),
+        packet(500, -900),
+        packet(510, 1),
+    ];
+    assert!(!audible(&list, at(0), at(500)));
+    assert!(audible(&list, at(0), at(501)) && audible(&list, at(505), at(600)));
+    assert!(!audible(&list, at(510), at(600)) && !audible(&[], at(0), at(9)));
 }
 #[test]
 fn old_audio_and_levels_are_released() {

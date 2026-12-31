@@ -1,107 +1,26 @@
+//! Settings in the middle of the overlay. Everything applies at once, except
+//! recording parameters, which restart capture and therefore ask first.
 use crate::{
-    OverlayCapture, Settings,
+    App, OverlayCapture, Settings,
     audio::Mode,
-    bridge::{self, Reply, Request},
     buffer::Codec,
     compat::Report,
     encoder::{self, Backend},
-    language::{self, tr},
-    options::Stamp,
+    language::tr,
+    look::{self, End, Icon, PAD, ROW},
+    options::{self, Stamp},
+    panel::{Design, bar, duration},
 };
-use eframe::egui::{self, Button, Color32 as C, RichText, Ui, ViewportCommand as V, vec2};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use eframe::egui::{
+    self, Align, Align2, Color32 as C, Key, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2,
+};
 use std::{
-    io::{self, BufRead},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
-
-pub fn run() -> eframe::Result {
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).is_err() {
-        return Ok(());
-    }
-    let Ok(Reply::State(cfg, startup, shared)) = serde_json::from_str(&line) else {
-        return Ok(());
-    };
-    language::set(cfg.english);
-    let opts = eframe::NativeOptions {
-        centered: true,
-        persist_window: false,
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([850., 595.])
-            .with_min_inner_size([780., 530.]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        tr("Rewind — Настройки", "Rewind — Settings"),
-        opts,
-        Box::new(move |cc| {
-            let RawWindowHandle::Win32(win) = cc.window_handle()?.as_raw() else {
-                return Err("Expected Win32".into());
-            };
-            let hwnd = win.hwnd.get();
-            let (tx, rx) = mpsc::channel();
-            let ctx = cc.egui_ctx.clone();
-            thread::spawn(move || {
-                for line in io::stdin().lock().lines().map_while(Result::ok) {
-                    if let Ok(reply) = serde_json::from_str(&line) {
-                        if tx.send(reply).is_err() {
-                            return;
-                        }
-                        ctx.request_repaint();
-                    }
-                }
-                ctx.send_viewport_cmd(V::Close);
-                ctx.request_repaint();
-            });
-            let (sender, probes) = mpsc::channel();
-            let wake = cc.egui_ctx.clone();
-            let start_mode = cfg.options.cbr;
-            thread::spawn(move || {
-                let devices = encoder::adapters();
-                let unknown = devices.iter().all(Option::is_none);
-                for cbr in [start_mode, !start_mode] {
-                    for backend in Backend::ALL {
-                        for codec in Codec::ALL {
-                            let ok = (unknown || devices.contains(&Some(backend)))
-                                && crate::capture::available(backend, codec, cbr.then_some(12));
-                            if sender.send((cbr, backend, codec, ok)).is_err() {
-                                return;
-                            }
-                            wake.request_repaint();
-                        }
-                    }
-                }
-            });
-            let mut window = Preferences {
-                probes,
-                available: Support::default(),
-                writer: Box::new(io::stdout()),
-                current: *cfg.clone(),
-                draft: *cfg,
-                startup,
-                shared,
-                hwnd,
-                rx,
-                page: 0,
-                waiting: false,
-                reset: false,
-                confirm: false,
-                message: String::new(),
-                error: false,
-                mics: vec![],
-                report: None,
-                pending: None,
-                inputs: None,
-                layout: crate::display::detect(),
-                refresh_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
-            };
-            window.protect();
-            Ok(Box::new(window))
-        }),
-    )
-}
+type Devices = Vec<(String, String)>;
+type Probe = (bool, Backend, Codec, bool);
 
 #[derive(Default)]
 struct Support([[[Option<bool>; 3]; 3]; 2]);
@@ -122,29 +41,93 @@ impl Support {
         })
     }
 }
-type Devices = Vec<(String, String)>;
-struct Preferences {
+/// Which shortcut a row edits, in the order of `Settings::keys`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Slot {
+    Pause,
+    Save,
+    Mic,
+    Menu,
+}
+pub struct Prefs {
+    pub draft: Settings,
+    pub page: usize,
+    pub capture: Option<Slot>,
+    // The last draft that could not be applied, so it is not retried every frame.
+    refused: Option<Settings>,
+    error: String,
+    confirm: bool,
+    mics: Devices,
+    inputs: Option<mpsc::Receiver<Option<Devices>>>,
     report: Option<Report>,
     pending: Option<mpsc::Receiver<Report>>,
-    inputs: Option<mpsc::Receiver<Option<Devices>>>,
-    probes: mpsc::Receiver<(bool, Backend, Codec, bool)>,
-    available: Support,
-    writer: Box<dyn io::Write>,
-    current: Settings,
-    draft: Settings,
-    rx: mpsc::Receiver<Reply>,
-    hwnd: isize,
-    startup: bool,
-    shared: bool,
-    page: usize,
-    waiting: bool,
-    reset: bool,
-    confirm: bool,
-    message: String,
-    error: bool,
-    mics: Vec<(String, String)>,
-    layout: crate::display::Layout,
-    refresh_at: std::time::Instant,
+    support: Support,
+    probes: Option<mpsc::Receiver<Probe>>,
+}
+fn pages() -> [(&'static str, Icon); 6] {
+    [
+        (tr("Запись", "Recording"), Icon::Screen),
+        (tr("Звук", "Audio"), Icon::Audio),
+        (tr("Сохранение", "Saving"), Icon::Save),
+        (tr("Клавиши", "Shortcuts"), Icon::Key),
+        (tr("Панель", "Panel"), Icon::Pen),
+        (tr("Общие", "General"), Icon::Gear),
+    ]
+}
+/// A settings row: title and hint on the left, controls on the right.
+fn op(ui: &mut Ui, title: &str, sub: &str, controls: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .id_salt(title)
+            .max_rect(rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    controls(&mut right);
+    let width = right.min_rect().left() - rect.left() - 16.;
+    let (x, c) = (rect.left(), rect.center().y);
+    let p = ui.painter();
+    if sub.is_empty() {
+        look::fit(
+            p,
+            pos2(x, c),
+            Align2::LEFT_CENTER,
+            title,
+            look::font(15.),
+            look::INK,
+            width,
+        );
+    } else {
+        look::fit(
+            p,
+            pos2(x, c - 1.),
+            Align2::LEFT_BOTTOM,
+            title,
+            look::font(15.),
+            look::INK,
+            width,
+        );
+        look::fit(
+            p,
+            pos2(x, c + 1.),
+            Align2::LEFT_TOP,
+            sub,
+            look::font(13.),
+            look::dim(),
+            width,
+        );
+    }
+    p.rect_filled(
+        Rect::from_min_size(pos2(x, rect.bottom() - 1.), vec2(rect.width(), 1.)),
+        0,
+        look::line(),
+    );
+}
+fn choose<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[(T, &str)]) {
+    let labels: Vec<_> = items.iter().map(|(v, s)| (*s, v == value)).collect();
+    if let Some(i) = look::tabs(ui, &labels) {
+        *value = items[i].0;
+    }
 }
 fn pick_folder(hwnd: isize) -> windows::core::Result<String> {
     use windows::Win32::{Foundation::HWND, System::Com::*, UI::Shell::*};
@@ -173,42 +156,102 @@ fn pick_folder(hwnd: isize) -> windows::core::Result<String> {
         Ok(result?)
     }
 }
-fn card(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(C::from_gray(38))
-        .corner_radius(10)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(10., 10.);
-            show(ui)
+/// Modifiers arrive as keys of their own, often in the same frame as the real one.
+fn is_modifier(key: Key) -> bool {
+    ["Control", "Alt", "Shift", "Super", "Meta"]
+        .iter()
+        .any(|m| key.name().starts_with(m))
+}
+/// Text understood by the shortcut parser, or None while only modifiers are down.
+fn combination(key: Key, m: egui::Modifiers) -> Option<String> {
+    let name = match key {
+        Key::Backslash => "\\",
+        Key::Minus => "-",
+        Key::Equals => "=",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Semicolon => ";",
+        Key::Slash => "/",
+        Key::Backtick => "`",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        other => other.name(),
+    };
+    let function = name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok();
+    // A bare letter would stop working in every other program.
+    if !function && !(m.ctrl || m.alt) {
+        return None;
+    }
+    let mut s = String::new();
+    for (on, part) in [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")] {
+        if on {
+            s += part;
+        }
+    }
+    s += name;
+    s.parse::<global_hotkey::hotkey::HotKey>().ok().map(|_| s)
+}
+impl Prefs {
+    fn new(cfg: Settings) -> Self {
+        Self {
+            draft: cfg,
+            page: 0,
+            capture: None,
+            refused: None,
+            error: String::new(),
+            confirm: false,
+            mics: vec![],
+            inputs: None,
+            report: None,
+            pending: None,
+            support: Support::default(),
+            probes: None,
+        }
+    }
+    fn key(&mut self, slot: Slot) -> &mut String {
+        match slot {
+            Slot::Pause => &mut self.draft.binds[0],
+            Slot::Save => &mut self.draft.binds[1],
+            Slot::Mic => &mut self.draft.options.mic_key,
+            Slot::Menu => &mut self.draft.options.menu_key,
+        }
+    }
+    fn probe(&mut self, ctx: &egui::Context) {
+        if self.probes.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.probes = Some(rx);
+        let wake = ctx.clone();
+        let first = self.draft.options.cbr;
+        thread::spawn(move || {
+            let devices = encoder::adapters();
+            let unknown = devices.iter().all(Option::is_none);
+            for cbr in [first, !first] {
+                for backend in Backend::ALL {
+                    for codec in Codec::ALL {
+                        let ok = (unknown || devices.contains(&Some(backend)))
+                            && crate::capture::available(backend, codec, cbr.then_some(12));
+                        if tx.send((cbr, backend, codec, ok)).is_err() {
+                            return;
+                        }
+                        wake.request_repaint();
+                    }
+                }
+            }
         });
-}
-fn label(ui: &mut Ui, s: &str) {
-    ui.label(RichText::new(s).strong().color(C::from_gray(232)).size(15.));
-}
-impl Preferences {
-    fn protect(&mut self) {
-        let mode = if self.shared {
-            OverlayCapture::Shared
-        } else {
-            OverlayCapture::Hidden
-        };
-        if let Err(e) = mode.apply(self.hwnd) {
-            self.fail(e.to_string());
-        }
     }
-    fn fail(&mut self, msg: String) {
-        self.message = msg;
-        self.waiting = false;
-        self.error = true;
-    }
-    fn request(&mut self, r: Request) {
-        self.waiting = true;
-        self.message.clear();
-        if let Err(e) = bridge::send(&mut self.writer, &r) {
-            self.fail(e.to_string());
+    fn list_mics(&mut self, ctx: &egui::Context) {
+        if self.inputs.is_some() {
+            return;
         }
+        let (tx, rx) = mpsc::channel();
+        self.inputs = Some(rx);
+        let wake = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(crate::wasapi::microphones().ok());
+            wake.request_repaint();
+        });
     }
     fn diagnose(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {
@@ -222,864 +265,1060 @@ impl Preferences {
             wake.request_repaint();
         });
     }
-    fn refresh_mics(&mut self, ctx: &egui::Context) {
-        if self.inputs.is_some() {
-            return;
+    fn poll(&mut self) {
+        for (cbr, backend, codec, ok) in self.probes.iter().flat_map(|p| p.try_iter()) {
+            self.support.0[cbr as usize][backend as usize][codec as usize] = Some(ok);
         }
-        let (tx, rx) = mpsc::channel();
-        self.inputs = Some(rx);
-        let wake = ctx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(crate::wasapi::microphones().ok());
-            wake.request_repaint();
-        });
-    }
-    fn diagnostics(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            label(ui, tr("Совместимость", "Compatibility"));
-            if self.pending.is_some() {
-                ui.spinner();
-            } else if ui.button(tr("Проверить", "Check")).clicked() {
-                self.diagnose(ui.ctx());
-            }
-        });
-        if let Some(report) = &self.report {
-            let build = report
-                .build
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "—".into());
-            let version = report.ffmpeg.as_deref().unwrap_or("—");
-            ui.weak(tr_format!(
-                "Windows · сборка {build}    FFmpeg · {version}",
-                "Windows · build {build}    FFmpeg · {version}"
-            ));
-            if let Some(warning) = report.video_warning() {
-                ui.colored_label(C::LIGHT_YELLOW, warning);
-            } else {
-                ui.label(tr(
-                    "Захват экрана ddagrab и AAC доступны",
-                    "Desktop capture filter and AAC available",
-                ));
-            }
-            if let Some(code) = report.loopback_error {
-                ui.colored_label(
-                    C::LIGHT_YELLOW,
-                    tr_format!(
-                        "Звук приложений недоступен · 0x{code:08X}",
-                        "Per-app audio unavailable · 0x{code:08X}"
-                    ),
-                );
-            } else {
-                ui.label(tr(
-                    "Раздельный захват звука доступен",
-                    "Per-app audio available",
-                ));
-            }
+        if let Some(result) = self.inputs.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.inputs = None;
+            self.mics = result.unwrap_or_default();
+        }
+        if let Some(report) = self.pending.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.pending = None;
+            self.report = Some(report);
         }
     }
-    fn reset_draft(&mut self) {
-        self.draft = Settings {
-            paused: self.current.paused,
-            ..Default::default()
-        };
-        self.reset = true;
-        self.confirm = false;
-        self.message.clear();
+    fn encoder_ready(&self, live: &Settings) -> bool {
+        let (a, b) = (&self.draft.options, &live.options);
+        (a.codec, a.backend, a.cbr) == (b.codec, b.backend, b.cbr)
+            || self.support.codecs(a.cbr, a.backend)[a.codec as usize] == Some(true)
     }
-    fn recording(&mut self, ui: &mut Ui) {
+    fn recording(&mut self, ui: &mut Ui, screens: &crate::display::Layout) {
+        let support = self
+            .support
+            .codecs(self.draft.options.cbr, self.draft.options.backend);
         let cfg = &mut self.draft;
-        card(ui, |ui| {
-            label(ui, tr("Мониторы", "Displays"));
-            for i in self.layout.order {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [185., 28.],
-                        egui::Checkbox::new(&mut cfg.enabled[i], &self.layout.names[i]),
-                    );
-                    ui.add_sized(
-                        [149., 28.],
-                        egui::Label::new(self.layout.description(i)).truncate(),
-                    )
-                    .on_hover_text(self.layout.description(i));
+        for i in screens.order {
+            op(ui, &screens.names[i], &screens.description(i), |ui| {
+                ui.push_id(i, |ui| {
+                    look::switch(ui, &mut cfg.enabled[i]);
+                    ui.add_space(8.);
                     ui.add_enabled_ui(cfg.enabled[i], |ui| {
-                        for fps in [30, 60] {
-                            ui.selectable_value(&mut cfg.fps[i], fps, format!("{fps} FPS"));
-                        }
-                        if cfg.options.cbr {
-                            ui.add(
-                                egui::DragValue::new(&mut cfg.options.mbps[i])
-                                    .range(1..=200)
-                                    .suffix(tr(" Мбит/с", " Mbps")),
-                            );
-                        }
+                        choose(ui, &mut cfg.fps[i], &[(30, "30 FPS"), (60, "60 FPS")]);
                     });
                 });
-            }
-            if self
-                .layout
-                .modes
-                .iter()
-                .flatten()
-                .any(|m| m.hdr == Some(true))
-            {
-                ui.colored_label(
-                    C::LIGHT_YELLOW,
-                    tr(
-                        "Обнаружен HDR. Rewind записывает SDR 8 бит. Цвета могут отличаться.",
-                        "HDR detected. Rewind records 8-bit SDR. Colors may differ.",
-                    ),
-                );
-            }
-            if let Some(first) = cfg.enabled.iter().position(|v| *v)
-                && (cfg.quick >= 2 && cfg.enabled.contains(&false)
-                    || cfg.quick < 2 && !cfg.enabled[cfg.quick])
-            {
-                cfg.quick = first;
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                let auto = tr("Авто", "Auto");
-                egui::ComboBox::from_id_salt("encoder")
-                    .width(120.)
-                    .selected_text(cfg.options.backend.map(Backend::label).unwrap_or(auto))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut cfg.options.backend, None, auto);
-                        for b in Backend::ALL {
-                            let codecs = self.available.codecs(cfg.options.cbr, Some(b));
-                            ui.add_enabled_ui(codecs.contains(&Some(true)), |ui| {
-                                ui.selectable_value(&mut cfg.options.backend, Some(b), b.label())
-                                    .on_disabled_hover_text(tr(
-                                        "Нет доступных кодеков в этом режиме",
-                                        "No available codecs in this mode",
-                                    ));
-                            });
-                        }
-                    })
-                    .response
-                    .on_hover_text(tr(
-                        "Аппаратный кодировщик. Авто начинает с адаптера экрана.",
-                        "Hardware encoder. Auto starts with the display adapter.",
-                    ));
-
-                ui.selectable_value(&mut cfg.options.cbr, false, tr("Качество", "Quality"));
-                ui.selectable_value(&mut cfg.options.cbr, true, tr("Битрейт", "Bitrate"));
             });
-            if cfg.options.cbr {
-                ui.weak(tr(
-                    "CBR · задай целевой битрейт для каждого экрана выше.",
-                    "CBR · set the target bitrate for each display above.",
-                ));
-            } else {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut cfg.qp, 16..=32).text(tr("Уровень", "Level")));
-                    if cfg.options.backend == Some(Backend::Qsv) {
-                        ui.weak(format!("ICQ {}", cfg.qp));
-                    } else if cfg.options.backend.is_some() {
-                        ui.weak(format!("QP {}", cfg.options.codec.qp(cfg.qp)));
-                    }
-                    for (n, title) in [
-                        (28, tr("Эконом", "Small")),
-                        (21, tr("Баланс", "Balanced")),
-                        (17, tr("Высокое", "High")),
-                    ] {
-                        ui.selectable_value(&mut cfg.qp, n, title);
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.add_sized([120., 28.], egui::Label::new(tr("Кодек", "Codec")));
-                let available = self.available.codecs(cfg.options.cbr, cfg.options.backend);
-                for (codec, status) in Codec::ALL.into_iter().zip(available) {
-                    let hint = if status.is_none() {
-                        tr("Проверяем GPU…", "Checking GPU…")
-                    } else {
-                        tr(
-                            "Проверь драйвер и свободные сеансы GPU.",
-                            "Check driver and free GPU sessions.",
-                        )
-                    };
-                    ui.add_enabled_ui(status == Some(true), |ui| {
-                        ui.selectable_value(&mut cfg.options.codec, codec, codec.label())
-                            .on_disabled_hover_text(hint);
-                    });
-                }
-                if available.contains(&None) {
-                    ui.spinner();
-                } else if available[cfg.options.codec as usize] == Some(false) {
-                    ui.colored_label(C::LIGHT_YELLOW, tr("Недоступен", "Unavailable"));
-                }
-            });
-        });
-        card(ui, |ui| {
-            label(
+        }
+        // The save key needs a display that is being recorded.
+        if let Some(first) = cfg.enabled.iter().position(|on| *on)
+            && (cfg.quick >= 2 && cfg.enabled.contains(&false)
+                || cfg.quick < 2 && !cfg.enabled[cfg.quick])
+        {
+            cfg.quick = first;
+        }
+        if screens.modes.iter().flatten().any(|m| m.hdr == Some(true)) {
+            ui.add_space(10.);
+            look::note(
                 ui,
-                tr("История в оперативной памяти", "Replay history in RAM"),
+                tr(
+                    "Экран в режиме HDR. Rewind записывает SDR, цвета могут отличаться.",
+                    "HDR display. Rewind records SDR, colors may differ.",
+                ),
+                look::WARN,
             );
-            ui.horizontal(|ui| {
-                ui.label(tr("Длина", "Length"));
-                ui.add(
-                    egui::DragValue::new(&mut cfg.options.seconds)
-                        .range(30..=1200)
-                        .suffix(tr(" с", " s")),
-                );
-                for n in [30, 60, 300, 600, 1200] {
-                    let t = if n == 30 {
-                        tr("30 с", "30 s").to_owned()
-                    } else {
-                        tr_format!("{} мин", "{} min", n / 60)
-                    };
-                    ui.selectable_value(&mut cfg.options.seconds, n, t);
+            ui.add_space(10.);
+        }
+        op(ui, tr("Режим", "Mode"), "", |ui| {
+            choose(
+                ui,
+                &mut cfg.options.cbr,
+                &[
+                    (false, tr("Постоянное качество", "Constant quality")),
+                    (true, tr("Постоянный битрейт", "Constant bitrate")),
+                ],
+            );
+        });
+        if cfg.options.cbr {
+            for i in screens.order {
+                if !cfg.enabled[i] {
+                    continue;
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Лимит", "Budget"));
-                ui.add(
-                    egui::DragValue::new(&mut cfg.memory_mib)
-                        .speed(32)
-                        .range(512..=16384)
-                        .suffix(tr(" МиБ", " MiB")),
-                );
-                ui.weak(tr(
-                    "На все экраны и звук вместе",
-                    "Shared by video and audio",
-                ));
-            });
-            if cfg.options.cbr {
-                let video = cfg
-                    .options
-                    .mbps
-                    .iter()
-                    .zip(cfg.enabled)
-                    .filter(|(_, on)| *on)
-                    .map(|(r, _)| *r as usize)
-                    .sum::<usize>()
-                    * cfg.options.seconds
-                    * 125000
-                    / 1048576;
-                ui.colored_label(
-                    if video > cfg.memory_mib {
-                        C::LIGHT_YELLOW
-                    } else {
-                        C::LIGHT_GRAY
+                op(
+                    ui,
+                    &screens.names[i],
+                    tr("Битрейт видео", "Video bitrate"),
+                    |ui| {
+                        ui.add_space(4.);
+                        let mut rate = cfg.options.mbps[i] as f32;
+                        ui.add_sized(
+                            [76., 20.],
+                            egui::Label::new(tr_format!(
+                                "{} Мбит/с",
+                                "{} Mbps",
+                                cfg.options.mbps[i]
+                            )),
+                        );
+                        ui.push_id(i, |ui| {
+                            if look::slider(ui, 220., &mut rate, 2.0..=100.).changed() {
+                                cfg.options.mbps[i] = rate as u32;
+                            }
+                        });
                     },
-                    tr_format!(
-                        "Оценка видео без звука   ≈ {video} МиБ",
-                        "Video only   ≈ {video} MiB"
-                    ),
                 );
             }
-            ui.weak(tr(
-                "При заполнении буфера самые старые секунды удаляются.",
-                "When the budget is reached, the oldest seconds expire first.",
-            ));
-        });
-        if cfg.changes_video(&self.current) {
-            ui.colored_label(
-                C::LIGHT_YELLOW,
+        } else {
+            op(
+                ui,
+                tr("Качество", "Quality"),
                 tr(
-                    "При применении видеозахват начнётся заново. История очистится.",
-                    "Applying restarts video capture and clears history.",
+                    "Чем выше, тем больше памяти занимает история",
+                    "Higher quality needs more memory",
                 ),
+                |ui| {
+                    choose(
+                        ui,
+                        &mut cfg.qp,
+                        &[
+                            (28, tr("Эконом", "Small")),
+                            (21, tr("Баланс", "Balanced")),
+                            (17, tr("Высокое", "High")),
+                        ],
+                    );
+                },
             );
+        }
+        let codec = if support.contains(&None) {
+            tr("Проверяю видеокарту…", "Checking the GPU…")
+        } else if support[cfg.options.codec as usize] == Some(false) {
+            tr(
+                "Этот кодек сейчас недоступен",
+                "This codec is unavailable now",
+            )
+        } else {
+            tr("Доступные на твоей видеокарте", "Available on your GPU")
+        };
+        op(ui, tr("Кодек", "Codec"), codec, |ui| {
+            let mut pick = None;
+            // Laid out right to left, so the last codec comes first.
+            for codec in Codec::ALL.into_iter().rev() {
+                ui.add_enabled_ui(support[codec as usize] == Some(true), |ui| {
+                    if look::tab(ui, 66., codec.label(), cfg.options.codec == codec).clicked() {
+                        pick = Some(codec);
+                    }
+                });
+            }
+            if let Some(c) = pick {
+                cfg.options.codec = c;
+            }
+        });
+        let auto = tr("Авто", "Auto");
+        op(ui, tr("Кодировщик", "Encoder"), "", |ui| {
+            egui::ComboBox::from_id_salt("encoder")
+                .width(190.)
+                .selected_text(cfg.options.backend.map_or(auto, Backend::label))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut cfg.options.backend, None, auto);
+                    for b in Backend::ALL {
+                        let known = self.support.codecs(cfg.options.cbr, Some(b));
+                        ui.add_enabled_ui(known.contains(&Some(true)), |ui| {
+                            ui.selectable_value(&mut cfg.options.backend, Some(b), b.label());
+                        });
+                    }
+                });
+        });
+        op(
+            ui,
+            tr("Длина истории", "History length"),
+            "",
+            |ui| {
+                let names = [30, 60, 300, 600, 1200].map(|n| (n, duration(n)));
+                let items: Vec<_> = names.iter().map(|(n, s)| (*n, s.as_str())).collect();
+                choose(ui, &mut cfg.options.seconds, &items);
+            },
+        );
+        op(
+            ui,
+            tr("Лимит памяти", "Memory limit"),
+            tr(
+                "На все экраны и звук вместе",
+                "For all screens and audio together",
+            ),
+            |ui| {
+                let names = [2, 4, 8, 16].map(|n| (n * 1024, tr_format!("{} ГБ", "{} GB", n)));
+                let items: Vec<_> = names.iter().map(|(n, s)| (*n, s.as_str())).collect();
+                choose(ui, &mut cfg.memory_mib, &items);
+            },
+        );
+        if cfg.options.cbr {
+            let rate: u32 = (0..2)
+                .filter(|i| cfg.enabled[*i])
+                .map(|i| cfg.options.mbps[i])
+                .sum();
+            let need = rate as usize * cfg.options.seconds * 125_000 / 1_048_576;
+            if need > cfg.memory_mib {
+                ui.add_space(10.);
+                look::note(
+                    ui,
+                    &tr_format!(
+                        "Для такой истории нужно около {} МБ. Она получится короче.",
+                        "This history needs about {} MB. It will be shorter.",
+                        need
+                    ),
+                    look::WARN,
+                );
+            }
         }
     }
     fn audio(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            label(ui, tr("Микрофон", "Microphone"));
-            ui.checkbox(
-                &mut self.draft.sound.mic,
-                tr("Записывать микрофон", "Record microphone"),
-            );
-            ui.horizontal(|ui| {
-                let id = &mut self.draft.sound.mic_id;
+        let sound = &mut self.draft.sound;
+        op(
+            ui,
+            tr("Микрофон", "Microphone"),
+            tr(
+                "Если выбранный отключён, другой не включится",
+                "Another one is never used instead",
+            ),
+            |ui| {
+                look::switch(ui, &mut sound.mic);
+                ui.add_space(10.);
                 let default = tr("По умолчанию в Windows", "Windows default");
-                let title = if id.is_empty() {
+                let title = if sound.mic_id.is_empty() {
                     default
                 } else if self.inputs.is_some() {
-                    tr("Поиск микрофонов…", "Checking microphones…")
+                    tr("Ищу микрофоны…", "Looking for microphones…")
                 } else {
                     self.mics
                         .iter()
-                        .find(|(k, _)| k == id)
-                        .map(|(_, n)| n.as_str())
-                        .unwrap_or(tr("Устройство отключено", "Device disconnected"))
+                        .find(|(k, _)| *k == sound.mic_id)
+                        .map_or(tr("Отключён", "Disconnected"), |(_, n)| n)
                 };
                 egui::ComboBox::from_id_salt("input")
-                    .width(360.)
+                    .width(250.)
+                    .truncate()
                     .selected_text(title)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(id, String::new(), default);
+                        ui.selectable_value(&mut sound.mic_id, String::new(), default);
                         for (key, name) in &self.mics {
-                            ui.selectable_value(id, key.clone(), name);
+                            ui.selectable_value(&mut sound.mic_id, key.clone(), name);
                         }
                     });
-                if ui.button(tr("Обновить", "Refresh")).clicked() {
-                    self.refresh_mics(ui.ctx());
-                }
-            });
-            ui.weak(tr(
-                "Если выбранный микрофон отключён, другой не включится автоматически.",
-                "An unavailable selected microphone will not be replaced automatically.",
-            ));
-        });
-        let sound = &mut self.draft.sound;
-        card(ui, |ui| {
-            label(ui, tr("Звук приложений", "Application audio"));
-            if sound.mode != Mode::Simple
-                && self
-                    .report
-                    .as_ref()
-                    .is_some_and(|r| r.loopback_error.is_some())
-            {
-                ui.colored_label(C::LIGHT_YELLOW,tr("Windows не открыла отдельный поток. Можно выбрать «Система», если нужен весь звук, включая исключённые приложения.","Windows could not open per-app audio. System mode includes all apps, even excluded ones."));
-            }
-            ui.horizontal(|ui| {
-                for (m, name) in [
-                    (Mode::Auto, tr("Авто", "Auto")),
-                    (Mode::Selected, tr("Выборочно", "Selected")),
-                    (Mode::Simple, tr("Система", "System")),
-                ] {
-                    ui.selectable_value(&mut sound.mode, m, name);
-                }
-            });
-            ui.weak(match sound.mode {
-                Mode::Auto => tr(
-                    "Все приложения, кроме исключённых в микшере.",
-                    "All applications except those excluded in the mixer.",
-                ),
-                Mode::Selected => tr(
-                    "Только приложения, отмеченные в микшере.",
-                    "Only applications enabled in the mixer.",
-                ),
-                Mode::Simple => tr(
-                    "Общий звук Windows. Исключения по приложениям не действуют.",
-                    "One Windows output stream. Application exclusions are ignored.",
-                ),
-            });
-        });
-        card(ui, |ui| {
-            label(ui, tr("Дорожки MP4", "MP4 tracks"));
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut sound.mix, tr("Общий микс", "Full mix"));
-                ui.checkbox(&mut sound.stems, tr("Отдельные дорожки", "Separate tracks"));
-            });
-            if !sound.mix && !sound.stems {
-                ui.colored_label(
-                    C::LIGHT_YELLOW,
-                    tr("Видео сохранится без звука", "Videos will be silent"),
-                );
-            }
-        });
-    }
-    fn files(&mut self, ui: &mut Ui) {
-        let cfg = &mut self.draft;
-        let mut failure = None;
-        card(ui, |ui| {
-            label(ui, tr("Папка клипов", "Clip folder"));
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut cfg.options.folder)
-                        .desired_width(ui.available_width() - 126.)
-                        .hint_text(crate::output().display().to_string()),
-                );
-                if ui.button(tr("Выбрать…", "Browse…")).clicked() {
-                    match pick_folder(self.hwnd) {
-                        Ok(p) => cfg.options.folder = p,
-                        Err(e) if e.code().0 as u32 == 0x800704C7 => {}
-                        Err(e) => failure = Some(e.to_string()),
-                    }
-                }
-            });
-            label(ui, tr("Шаблон имени", "Filename template"));
-            ui.add(
-                egui::TextEdit::singleline(&mut cfg.options.template).desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                for tag in ["{date}", "{time}", "{screen}"] {
-                    if ui.small_button(tag).clicked() {
-                        cfg.options.template.push_str(tag);
-                    }
-                }
-                if ui.small_button(tr("Стандартный", "Default")).clicked() {
-                    cfg.options.template = crate::options::Options::default().template;
-                }
-            });
-            match cfg.options.filename(&Stamp::now(), "1", 0) {
-                Ok(s) => {
-                    ui.weak(s);
-                }
-                Err(e) => {
-                    ui.colored_label(C::LIGHT_RED, e);
-                }
-            }
-        });
-        card(ui, |ui| {
-            label(ui, tr("Быстрый откат", "Quick save"));
-            ui.horizontal_wrapped(|ui| {
-                for i in self.layout.order {
-                    ui.add_enabled_ui(cfg.enabled[i], |ui| {
-                        ui.selectable_value(&mut cfg.quick, i, &self.layout.names[i]);
-                    });
-                }
-                ui.add_enabled_ui(cfg.enabled == [true, true], |ui| {
-                    ui.selectable_value(&mut cfg.quick, 2, tr("Два файла", "Two files"));
-                    ui.selectable_value(&mut cfg.quick, 3, "32:9");
-                });
-            });
-        });
-        card(ui, |ui| {
-            label(ui, tr("После сохранения", "After saving"));
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut cfg.options.notify,
-                    tr("Уведомления Windows", "Windows notifications"),
-                );
-                ui.checkbox(
-                    &mut cfg.options.chime,
-                    tr("Звуковой сигнал", "Play a sound"),
-                );
-            });
-        });
-        if let Some(e) = failure {
-            self.fail(e);
-        }
-    }
-    fn shortcuts(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            let [pause, quick] = &mut self.draft.binds;
-            for (name, key) in [
-                (
-                    tr("Показать или скрыть оверлей", "Toggle overlay"),
-                    &mut self.draft.options.menu_key,
-                ),
-                (tr("Пауза и очистка", "Pause and clear"), pause),
-                (tr("Сохранить откат", "Quick save"), quick),
-                (
-                    tr("Вкл. или выкл. микрофон", "Toggle microphone"),
-                    &mut self.draft.options.mic_key,
-                ),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.add_sized([232., 34.], egui::Label::new(name));
-                    ui.add(
-                        egui::TextEdit::singleline(key)
-                            .desired_width(176.)
-                            .hint_text(tr("Не назначено", "Unassigned")),
-                    );
-                    if ui.small_button(tr("Очистить", "Clear")).clicked() {
-                        key.clear();
-                    }
-                });
-            }
-            ui.separator();
-            ui.weak(tr("Введи сочетание текстом, например Alt+F8 или Ctrl+Shift+M. Для оверлея оставь одно сочетание. Остальные можно очистить.","Type a shortcut such as Alt+F8 or Ctrl+Shift+M. Keep a shortcut for the overlay. Other shortcuts are optional."));
-            if let Err(e) = self.draft.checked_keys() {
-                ui.colored_label(C::LIGHT_RED, e);
-            }
-        });
-    }
-    fn general(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            label(ui, tr("Язык интерфейса", "Language"));
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.draft.english, false, "Русский");
-                ui.selectable_value(&mut self.draft.english, true, "English");
-            });
-        });
-        card(ui, |ui| {
-            label(ui, tr("Действуют сразу", "Immediate controls"));
-            let mut start = self.startup;
-            if ui
-                .checkbox(
-                    &mut start,
-                    tr(
-                        "Запускать Rewind при входе в Windows",
-                        "Start Rewind at sign-in",
-                    ),
-                )
-                .changed()
-            {
-                self.request(Request::Startup(start));
-            }
-            ui.weak(tr(
-                "При запуске сохранится последнее состояние записи или паузы.",
-                "Rewind remembers whether recording was running or paused.",
-            ));
-            ui.separator();
-            let mut share = self.shared;
-            if ui
-                .checkbox(
-                    &mut share,
-                    tr(
-                        "Показывать оверлей на демке",
-                        "Show overlay in screen shares",
-                    ),
-                )
-                .changed()
-            {
-                self.request(Request::Share(share));
-            }
-            ui.weak(tr(
-                "До перезапуска. Панель и настройки могут попасть в запись и трансляцию.",
-                "Until restart. The overlay and settings may appear in recordings and streams.",
-            ));
-        });
-        card(ui, |ui| self.diagnostics(ui));
-        card(ui, |ui| {
-            if self.confirm {
-                ui.label(tr("Сбросить также исключения звука и клавиши? Автозапуск, режим демки и пауза сохранятся.","Also reset audio exclusions and shortcuts? Startup, sharing and pause will be preserved."));
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Да, сбросить", "Reset defaults")).clicked() {
-                        self.reset_draft();
-                    }
-                    if ui.button(tr("Отмена", "Cancel")).clicked() {
-                        self.confirm = false;
-                    }
-                });
-            } else if ui
-                .button(tr("Сбросить настройки…", "Reset settings…"))
-                .clicked()
-            {
-                self.confirm = true;
-            }
-        });
-    }
-}
-impl eframe::App for Preferences {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(report) => {
-                    self.report = Some(report);
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.fail(tr("Проверка прервана", "Check interrupted").into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.inputs {
-            match rx.try_recv() {
-                Ok(Some(devices)) => {
-                    self.mics = devices;
-                    self.inputs = None;
-                }
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.inputs = None;
-                    self.fail(tr("Нет списка микрофонов", "Could not list microphones").into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        while let Ok(reply) = self.rx.try_recv() {
-            match reply {
-                Reply::Focus => {
-                    ctx.send_viewport_cmd(V::Minimized(false));
-                    ctx.send_viewport_cmd(V::Focus);
-                }
-                Reply::Mic(on) => {
-                    self.current.sound.mic = on;
-                    self.draft.sound.mic = on;
-                }
-                Reply::Error(e) => self.fail(e),
-                Reply::State(cfg, start, shared) => {
-                    self.current = *cfg.clone();
-                    self.draft = *cfg;
-                    self.reset = false;
-                    self.waiting = false;
-                    self.startup = start;
-                    self.shared = shared;
-                    language::set(self.draft.english);
-                    ctx.send_viewport_cmd(V::Title(
-                        tr("Rewind — Настройки", "Rewind — Settings").into(),
-                    ));
-                    self.layout = crate::display::detect();
-                    self.message = tr("Настройки сохранены", "Settings saved").into();
-                    self.error = false;
-                }
-                Reply::Shared(on) => {
-                    self.waiting = false;
-                    self.shared = on;
-                    self.protect();
-                }
-                Reply::Startup(on) => {
-                    self.waiting = false;
-                    self.startup = on;
-                }
-            }
-        }
-    }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.render(ui)
-    }
-}
-impl Preferences {
-    fn render(&mut self, ui: &mut Ui) {
-        if self.page == 0 || self.page == 2 {
-            let now = std::time::Instant::now();
-            if now >= self.refresh_at {
-                if let Ok(modes) = crate::display::try_modes() {
-                    self.layout = crate::display::layout(modes);
-                }
-                self.refresh_at = now + std::time::Duration::from_secs(2);
-            }
-            ui.ctx()
-                .request_repaint_after(self.refresh_at.saturating_duration_since(now));
-        }
-        for (cbr, backend, codec, ok) in self.probes.try_iter() {
-            self.available.0[cbr as usize][backend as usize][codec as usize] = Some(ok);
-        }
-        let ctx = ui.ctx().clone();
-        let pages = [
-            tr("Запись", "Recording"),
-            tr("Звук", "Audio"),
-            tr("Сохранение", "Saving"),
-            tr("Горячие клавиши", "Shortcuts"),
-            tr("Общие", "General"),
-        ];
-        let mut style = egui::Visuals::dark();
-        style.panel_fill = C::from_gray(23);
-        style.selection.bg_fill = C::from_gray(84);
-        style.selection.stroke.color = C::WHITE;
-        style.override_text_color = Some(C::from_gray(220));
-        ui.style_mut().visuals = style;
-        ui.spacing_mut().button_padding = vec2(12., 7.);
-        ui.spacing_mut().item_spacing = vec2(10., 12.);
-        egui::Panel::left("nav")
-            .exact_size(192.)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(C::from_gray(28)).inner_margin(16))
-            .show(ui, |ui| {
-                ui.add_space(8.);
-                ui.label(RichText::new("Rewind").size(23.).strong().color(C::WHITE));
-                ui.weak(if crate::profile::portable_dir().is_some() {
-                    concat!("v", env!("CARGO_PKG_VERSION"), " · Portable")
-                } else {
-                    concat!("v", env!("CARGO_PKG_VERSION"))
-                });
-                ui.add_space(14.);
-                for (n, title) in pages.iter().enumerate() {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 37.],
-                            Button::new(*title)
-                                .selected(n == self.page)
-                                .corner_radius(7),
-                        )
-                        .clicked()
-                    {
-                        self.page = n;
-                        self.confirm = false;
-                        if (n == 1 || n == 4) && self.report.is_none() {
-                            self.diagnose(ui.ctx());
-                        }
-                        if n == 1 {
-                            self.refresh_mics(ui.ctx());
-                        }
-                    }
-                }
-            });
-        egui::Panel::bottom("footer")
-            .exact_size(65.)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(C::from_gray(29)).inner_margin(14))
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let dirty = self.reset || self.current != self.draft;
-                    if ui
-                        .add_enabled(
-                            !self.waiting
-                                && dirty
-                                && ((self.current.options.codec == self.draft.options.codec
-                                    && self.current.options.backend == self.draft.options.backend
-                                    && self.current.options.cbr == self.draft.options.cbr)
-                                    || self.available.codecs(
-                                        self.draft.options.cbr,
-                                        self.draft.options.backend,
-                                    )[self.draft.options.codec as usize]
-                                        == Some(true)),
-                            Button::new(
-                                RichText::new(tr("Применить", "Apply")).color(C::from_gray(21)),
-                            )
-                            .fill(C::from_gray(232))
-                            .min_size(vec2(122., 34.)),
-                        )
-                        .clicked()
-                    {
-                        match self.draft.validate() {
-                            Ok(()) => self
-                                .request(Request::Apply(Box::new(self.draft.clone()), self.reset)),
-                            Err(e) => self.fail(e),
-                        }
-                    }
-                    if ui
-                        .add_enabled(!self.waiting, Button::new(tr("Отмена", "Cancel")))
-                        .clicked()
-                    {
-                        ctx.send_viewport_cmd(V::Close);
-                    }
-                    let text = if self.waiting {
-                        tr("Сохранение…", "Saving…")
-                    } else if dirty && !self.error {
-                        tr("Есть изменения", "Unsaved changes")
-                    } else {
-                        &self.message
-                    };
-                    ui.add(
-                        egui::Label::new(RichText::new(text).color(if self.error {
-                            C::LIGHT_RED
-                        } else {
-                            C::LIGHT_GRAY
-                        }))
-                        .truncate(),
-                    )
-                    .on_hover_text(text);
-                });
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(C::from_gray(23)).inner_margin(22))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(pages[self.page])
-                        .size(23.)
-                        .strong()
-                        .color(C::WHITE),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt(self.page)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(!self.waiting, |ui| match self.page {
-                            0 => self.recording(ui),
-                            1 => self.audio(ui),
-                            2 => self.files(ui),
-                            3 => self.shortcuts(ui),
-                            _ => self.general(ui),
-                        });
-                    });
-            });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    struct Capture(Rc<RefCell<Vec<u8>>>);
-    impl io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    #[test]
-    fn capabilities_are_specific_to_adapter_and_rate_mode() {
-        let mut support = Support::default();
-        assert_eq!(support.codecs(false, None), [None; 3]);
-        support.0[0] = [[Some(false); 3]; 3];
-        support.0[0][Backend::Qsv as usize][Codec::Hevc as usize] = Some(true);
-        assert_eq!(
-            support.codecs(false, None),
-            [Some(false), Some(true), Some(false)]
+            },
         );
-        assert_eq!(support.codecs(false, Some(Backend::Amf)), [Some(false); 3]);
-        assert_eq!(support.codecs(true, None), [None; 3]);
+        op(
+            ui,
+            tr("Звук приложений", "App audio"),
+            match sound.mode {
+                Mode::Auto => tr(
+                    "Всё, кроме исключений на панели",
+                    "Everything not turned off",
+                ),
+                Mode::Selected => tr("Только включённые на панели", "Only apps turned on"),
+                Mode::Simple => tr("Весь звук одной дорожкой", "All audio as one track"),
+            },
+            |ui| {
+                choose(
+                    ui,
+                    &mut sound.mode,
+                    &[
+                        (Mode::Auto, tr("Авто", "Auto")),
+                        (Mode::Selected, tr("Выборочно", "Selected")),
+                        (Mode::Simple, tr("Система", "System")),
+                    ],
+                );
+            },
+        );
+        if sound.mode != Mode::Simple
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.loopback_error.is_some())
+        {
+            ui.add_space(10.);
+            look::note(
+                ui,
+                tr(
+                    "Windows не даёт записать приложения отдельно. Работает только режим «Система».",
+                    "Windows does not allow separate app capture. Only System mode works.",
+                ),
+                look::WARN,
+            );
+            ui.add_space(10.);
+        }
+        op(
+            ui,
+            tr("Общий микс", "Full mix"),
+            tr("Одна дорожка со всем звуком", "One track with everything"),
+            |ui| {
+                look::switch(ui, &mut sound.mix);
+            },
+        );
+        op(
+            ui,
+            tr("Отдельные дорожки", "Separate tracks"),
+            tr("Удобно для монтажа", "Useful for editing"),
+            |ui| {
+                look::switch(ui, &mut sound.stems);
+            },
+        );
+        if !sound.mix && !sound.stems {
+            ui.add_space(10.);
+            look::note(
+                ui,
+                tr("Клипы сохранятся без звука.", "Clips will be silent."),
+                look::WARN,
+            );
+        }
     }
-    #[test]
-    fn settings_clicks_and_apply() {
-        let ctx = egui::Context::default();
-        let data = Rc::new(RefCell::new(Vec::new()));
-        let current = Settings {
-            paused: true,
-            ..Default::default()
-        };
-        let mut app = Preferences {
-            writer: Box::new(Capture(data.clone())),
-            draft: current.clone(),
-            current,
-            hwnd: 0,
-            startup: false,
-            shared: false,
-            rx: mpsc::channel().1,
-            probes: mpsc::channel().1,
-            available: Support([[[Some(true); 3]; 3]; 2]),
-            page: 0,
-            waiting: false,
-            reset: false,
-            confirm: false,
-            message: String::new(),
-            error: false,
-            mics: vec![],
-            report: None,
-            pending: None,
-            inputs: None,
-            layout: crate::display::detect(),
-            refresh_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
-        };
-        app.layout.modes = [None, None];
-        app.report = Some(Report::default());
-        let frame = |app: &mut Preferences, events| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(850., 595.),
-                )),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run_ui(input, |ui| app.render(ui));
-        };
-        let click = |app: &mut Preferences, x, y| {
-            let pos = egui::pos2(x, y);
-            frame(app, vec![egui::Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(
-                    app,
-                    vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    }],
+    /// True when the folder button was pressed. The dialog needs the whole app.
+    fn files(&mut self, ui: &mut Ui, game: &str) -> bool {
+        let o = &mut self.draft.options;
+        let mut browse = false;
+        op(
+            ui,
+            tr("Папка клипов", "Clip folder"),
+            &o.folder().display().to_string(),
+            |ui| {
+                browse = look::button(ui, tr("Выбрать", "Browse"), false).clicked();
+            },
+        );
+        op(
+            ui,
+            tr("Папка для каждой игры", "A folder for each game"),
+            tr(
+                "Клипы разложатся по играм и программам",
+                "Clips are sorted by game or program",
+            ),
+            |ui| {
+                look::switch(ui, &mut o.by_game);
+            },
+        );
+        ui.add_space(16.);
+        ui.label(tr("Имя файла", "File name"));
+        ui.add_space(8.);
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut o.template)
+                .desired_width(f32::INFINITY)
+                .margin(vec2(12., 11.)),
+        );
+        if field.has_focus() {
+            ui.painter().rect_stroke(
+                field.rect,
+                0,
+                egui::Stroke::new(2., look::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            for (tag, name) in [
+                ("{game}", tr("+ Игра", "+ Game")),
+                ("{date}", tr("+ Дата", "+ Date")),
+                ("{time}", tr("+ Время", "+ Time")),
+                ("{screen}", tr("+ Экран", "+ Screen")),
+            ] {
+                let used = o.template.contains(tag);
+                ui.add_enabled_ui(!used, |ui| {
+                    if look::tab(ui, 88., name, false).clicked() {
+                        if !o.template.is_empty() && !o.template.ends_with([' ', '-', '_']) {
+                            o.template.push(' ');
+                        }
+                        o.template.push_str(tag);
+                    }
+                });
+            }
+            ui.add_enabled_ui(o.template != options::TEMPLATE, |ui| {
+                if look::tab(ui, 122., tr("Сбросить", "Default"), false).clicked() {
+                    o.template = options::TEMPLATE.into();
+                }
+            });
+        });
+        ui.add_space(4.);
+        let stamp = Stamp::now(game.to_owned());
+        match o.filename(&stamp, "1", 0) {
+            Ok(name) => {
+                let folder = o.target(&stamp);
+                let folder = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                look::note(
+                    ui,
+                    &tr_format!(
+                        "Получится: {folder} \\ {name}",
+                        "Result: {folder} \\ {name}"
+                    ),
+                    look::dim(),
                 );
             }
-            frame(app, vec![]);
-        };
-        frame(&mut app, vec![]);
-        frame(&mut app, vec![]);
-        for b in &mut app.available.0[0] {
-            b[2] = Some(false);
+            Err(e) => look::note(ui, &e, look::WARN),
         }
-        click(&mut app, 525., 295.);
-        assert_eq!(app.draft.options.codec, Codec::H264);
-        app.available.0[0][Backend::Qsv as usize][2] = Some(true);
-        click(&mut app, 525., 295.);
-        assert_eq!(app.draft.options.codec, Codec::Av1);
-        click(&mut app, 476., 210.);
-        assert!(app.draft.options.cbr, "CBR");
-        click(&mut app, 645., 393.);
-        assert_eq!(app.draft.options.seconds, 1200);
-        for (page, y) in [(1, 170.), (2, 219.), (3, 268.), (4, 317.)] {
-            click(&mut app, 90., y);
-            assert_eq!(app.page, page);
+        ui.add_space(16.);
+        look::hline(ui, ui.min_rect().bottom());
+        op(
+            ui,
+            tr("Уведомления поверх игры", "Notices over the game"),
+            tr(
+                "Клип сохранён, откаты, микрофон",
+                "Clip saved, replays, microphone",
+            ),
+            |ui| {
+                look::switch(ui, &mut o.notify);
+            },
+        );
+        op(
+            ui,
+            tr("Звук при сохранении", "Sound when saved"),
+            "",
+            |ui| {
+                look::switch(ui, &mut o.chime);
+            },
+        );
+        browse
+    }
+    fn shortcuts(&mut self, ui: &mut Ui) -> Option<Slot> {
+        let mut start = None;
+        for (slot, name) in [
+            (
+                Slot::Menu,
+                tr("Показать или скрыть панель", "Show or hide the panel"),
+            ),
+            (Slot::Save, tr("Сохранить откат", "Save replay")),
+            (
+                Slot::Pause,
+                tr("Включить или выключить откаты", "Turn replays on or off"),
+            ),
+            (Slot::Mic, tr("Микрофон", "Microphone")),
+        ] {
+            let waiting = self.capture == Some(slot);
+            let label = if waiting {
+                tr("Нажми клавиши…", "Press keys…").to_owned()
+            } else if self.key(slot).trim().is_empty() {
+                tr("Не назначено", "Not set").into()
+            } else {
+                self.key(slot).trim().replace('+', " + ")
+            };
+            op(ui, name, "", |ui| {
+                ui.push_id(name, |ui| {
+                    let (rect, r) = ui.allocate_exact_size(vec2(190., 40.), Sense::click());
+                    ui.painter().rect_filled(rect, 0, look::FIELD);
+                    look::feedback(ui, rect, &r);
+                    if waiting {
+                        ui.painter().rect_stroke(
+                            rect,
+                            0,
+                            egui::Stroke::new(2., look::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    look::fit(
+                        ui.painter(),
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        &label,
+                        look::font(15.),
+                        if waiting { look::ACCENT } else { look::INK },
+                        178.,
+                    );
+                    if r.clicked() {
+                        start = Some(slot);
+                    }
+                });
+            });
         }
-        click(&mut app, 255., 563.);
-        let Request::Apply(cfg, reset) =
-            serde_json::from_slice::<Request>(&data.borrow()).expect("expected Apply")
-        else {
-            panic!()
+        ui.add_space(14.);
+        look::note(
+            ui,
+            tr(
+                "Нажми на поле, затем на клавиши. Esc отменяет, Backspace убирает сочетание.",
+                "Click a field, then press the keys. Esc cancels, Backspace clears.",
+            ),
+            look::dim(),
+        );
+        start
+    }
+    /// True when the widget editor should open.
+    fn panel(&mut self, ui: &mut Ui, shot: Option<&egui::TextureHandle>) -> bool {
+        let d = &mut self.draft.panel;
+        ui.add_space(16.);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 214.), Sense::hover());
+        preview(ui, rect, d, shot);
+        ui.add_space(4.);
+        op(
+            ui,
+            tr("Прозрачность", "Transparency"),
+            tr(
+                "0% сплошная, 100% только текст",
+                "0% is solid, 100% is text only",
+            ),
+            |ui| {
+                ui.add_sized([48., 20.], egui::Label::new(format!("{}%", d.clear)));
+                let mut v = f32::from(d.clear);
+                if look::slider(ui, 240., &mut v, 0.0..=100.).changed() {
+                    d.clear = v as u8;
+                }
+            },
+        );
+        op(
+            ui,
+            tr("Сторона экрана", "Screen side"),
+            "",
+            |ui| {
+                choose(
+                    ui,
+                    &mut d.right,
+                    &[(false, tr("Слева", "Left")), (true, tr("Справа", "Right"))],
+                );
+            },
+        );
+        let mut edit = false;
+        op(
+            ui,
+            tr("Виджеты", "Widgets"),
+            tr(
+                "Порядок и закрепление внизу",
+                "Order and pinning to the bottom",
+            ),
+            |ui| {
+                if look::button(ui, tr("Изменить", "Edit"), false).clicked() {
+                    edit = true;
+                }
+                let base = Design::default();
+                if d.list != base.list || d.foot != base.foot {
+                    ui.add_space(8.);
+                    if look::button(ui, tr("Сбросить", "Default"), false).clicked() {
+                        d.list = base.list;
+                        d.foot = base.foot;
+                    }
+                }
+            },
+        );
+        edit
+    }
+}
+/// A small copy of the panel over the current picture of the screen.
+fn preview(ui: &Ui, rect: Rect, d: &Design, shot: Option<&egui::TextureHandle>) {
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if let Some(t) = shot {
+        let height = rect.width() * 9. / 16.;
+        p.image(
+            t.id(),
+            Rect::from_center_size(rect.center(), vec2(rect.width(), height)),
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            C::WHITE,
+        );
+    } else {
+        // Light and dark bands stand in for a game until a frame is available.
+        for i in 0..8 {
+            let w = rect.width() / 8.;
+            let shade = [30, 90, 200, 120, 60, 230, 150, 40][i];
+            p.rect_filled(
+                Rect::from_min_size(rect.min + vec2(w * i as f32, 0.), vec2(w, rect.height())),
+                0,
+                C::from_rgb(shade / 2, shade, (shade / 4 * 3).saturating_add(40)),
+            );
+        }
+    }
+    look::set_clear(d.clear);
+    let mut side = rect;
+    side.set_width(250.);
+    if d.right {
+        side = side.translate(vec2(rect.width() - 250., 0.));
+    }
+    p.rect_filled(side, 0, look::surface(look::SOLID, 0.));
+    let head = Rect::from_min_size(side.min, vec2(250., 42.));
+    p.rect_filled(head, 0, C::from_white_alpha(10));
+    look::text(
+        &p,
+        pos2(head.left() + PAD, head.center().y),
+        Align2::LEFT_CENTER,
+        "Rewind",
+        look::semibold(15.),
+        look::INK,
+    );
+    for (i, (icon, title, sub)) in [
+        (Icon::Save, tr("Сохранить откат", "Save replay"), ""),
+        (
+            Icon::Screen,
+            tr("Экран", "Screen"),
+            tr("Основной", "Primary"),
+        ),
+        (Icon::Mic, tr("Микрофон", "Microphone"), ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        look::row_text(
+            &p,
+            Rect::from_min_size(
+                pos2(side.left(), head.bottom() + 56. * i as f32),
+                vec2(250., 56.),
+            ),
+            icon,
+            if i == 0 { look::ACCENT } else { look::INK },
+            title,
+            sub,
+            PAD,
+        );
+    }
+    look::set_clear(0);
+}
+impl App {
+    pub fn open_settings(&mut self) {
+        if self.prefs.is_none() {
+            self.editor.pause();
+            self.prefs = Some(Prefs::new(self.cfg.clone()));
+        }
+    }
+    pub fn close_settings(&mut self) {
+        if self.prefs.take().is_some_and(|p| p.capture.is_some()) {
+            self.bind();
+        }
+    }
+    pub fn settings(&mut self, ui: &mut Ui, full: Rect) {
+        let Some(mut p) = self.prefs.take() else {
+            return;
         };
-        assert!(cfg.options.cbr && cfg.options.seconds == 1200 && !reset);
-        assert_eq!(cfg.options.codec, Codec::Av1);
-        app.reset_draft();
-        assert!(app.draft.paused && app.reset && !app.draft.options.cbr);
-        assert_eq!(app.draft.options.seconds, 300);
-        assert_eq!(app.draft.options.codec, Codec::H264);
+        let ctx = ui.ctx().clone();
+        p.poll();
+        let size = vec2(full.width().min(880.), full.height().min(620.));
+        let rect = Rect::from_center_size(full.center(), size);
+        ui.painter().rect_filled(rect, 0, look::SOLID);
+        ui.interact(rect, ui.scope_id().with("settings-back"), Sense::click());
+        let mut ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("settings")
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        ui.set_clip_rect(rect);
+        let mut right = bar(&mut ui, tr("Настройки", "Settings"), "");
+        let mut close = look::icon_button(&mut right, Icon::Close, false, "").clicked();
+        let body = Rect::from_min_max(pos2(rect.left(), ui.min_rect().bottom()), rect.max);
+        let nav = Rect::from_min_size(body.min, vec2(196., body.height()));
+        ui.painter().rect_filled(nav, 0, look::RAISE);
+        let mut side = ui.new_child(UiBuilder::new().id_salt("nav").max_rect(nav));
+        side.add_space(8.);
+        for (n, (name, icon)) in pages().into_iter().enumerate() {
+            let (r, hit) = side.allocate_exact_size(vec2(nav.width(), 44.), Sense::click());
+            let on = p.page == n;
+            if on {
+                side.painter().rect_filled(r, 0, look::hover());
+            }
+            look::feedback(&side, r, &hit);
+            look::icon(
+                side.painter(),
+                pos2(r.left() + 28., r.center().y),
+                20.,
+                icon,
+                if on { look::ACCENT } else { look::dim() },
+            );
+            look::text(
+                side.painter(),
+                pos2(r.left() + 52., r.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                look::font(15.),
+                if on { look::INK } else { look::dim() },
+            );
+            if hit.clicked() && !on {
+                p.page = n;
+                p.confirm = false;
+                if p.capture.take().is_some() {
+                    self.bind();
+                }
+            }
+        }
+        look::text(
+            side.painter(),
+            pos2(nav.left() + PAD, nav.bottom() - 16.),
+            Align2::LEFT_BOTTOM,
+            &if crate::profile::portable_dir().is_some() {
+                format!("Rewind {} Portable", env!("CARGO_PKG_VERSION"))
+            } else {
+                format!("Rewind {}", env!("CARGO_PKG_VERSION"))
+            },
+            look::font(13.),
+            look::dim(),
+        );
+        // Start slow checks only for the page that shows them.
+        if self.smoke.is_none() {
+            match p.page {
+                0 => p.probe(&ctx),
+                1 if p.mics.is_empty() && p.report.is_none() => {
+                    p.list_mics(&ctx);
+                    p.diagnose(&ctx);
+                }
+                _ => {}
+            }
+        }
+        let video = p.draft.changes_video(&self.cfg);
+        let foot = if video || !p.error.is_empty() {
+            64.
+        } else {
+            0.
+        };
+        let page = Rect::from_min_max(
+            pos2(nav.right() + 24., body.top()),
+            pos2(body.right() - 8., body.bottom() - foot),
+        );
+        let mut inner = ui.new_child(UiBuilder::new().id_salt("page").max_rect(page));
+        inner.set_clip_rect(page);
+        let mut browse = false;
+        let mut capture = None;
+        let mut widgets = false;
+        egui::ScrollArea::vertical()
+            .id_salt(p.page)
+            .auto_shrink([false, false])
+            .show(&mut inner, |ui| {
+                ui.set_max_width(page.width() - 16.);
+                match p.page {
+                    0 => p.recording(ui, &self.live_layout),
+                    1 => p.audio(ui),
+                    2 => {
+                        browse =
+                            p.files(ui, &self.game.clone().unwrap_or_else(crate::game::desktop))
+                    }
+                    3 => capture = p.shortcuts(ui),
+                    4 => {
+                        let i = self.cfg.quick.min(1);
+                        let shot = self.thumbs[i].as_ref().or(self.thumbs[1 - i].as_ref());
+                        widgets = p.panel(ui, shot);
+                    }
+                    _ => self.general(ui, &mut p),
+                }
+                ui.add_space(20.);
+            });
+        if foot > 0. {
+            let r = Rect::from_min_max(pos2(nav.right(), body.bottom() - foot), body.max);
+            ui.painter().rect_filled(r, 0, look::RAISE);
+            let mut row = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("confirm")
+                    .max_rect(r.shrink2(vec2(24., 6.)))
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            let mut width = r.width() - 48.;
+            if video {
+                let ready = p.encoder_ready(&self.cfg);
+                row.add_enabled_ui(ready, |ui| {
+                    if look::button(ui, tr("Применить", "Apply"), true).clicked() {
+                        match self.apply(p.draft.clone()) {
+                            Ok(()) => p.error.clear(),
+                            Err(e) => p.error = e,
+                        }
+                    }
+                });
+                row.add_space(8.);
+                if look::button(&mut row, tr("Отмена", "Cancel"), false).clicked() {
+                    p.draft.keep_video(&self.cfg);
+                    p.error.clear();
+                }
+                width -= 260.;
+            }
+            let text = if p.error.is_empty() {
+                tr(
+                    "Запись перезапустится, история очистится",
+                    "Recording restarts and history is cleared",
+                )
+            } else {
+                &p.error
+            };
+            look::fit(
+                ui.painter(),
+                pos2(r.left() + 24., r.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                look::font(13.),
+                look::WARN,
+                width,
+            );
+        }
+        if browse {
+            // The system dialog takes focus from the overlay for a while.
+            let chosen = pick_folder(self.hwnd);
+            self.grace = Some(Instant::now() + Duration::from_secs(2));
+            self.focus(&ctx);
+            match chosen {
+                Ok(path) => p.draft.options.folder = path,
+                Err(e) if e.code().0 as u32 == 0x800704C7 => {}
+                Err(e) => p.error = e.to_string(),
+            }
+        }
+        if let Some(slot) = capture {
+            // Registered shortcuts never reach the window, so release them first.
+            self.unbind();
+            p.capture = Some(slot);
+        } else if let Some(slot) = p.capture {
+            self.listen(&ctx, &mut p, slot);
+        }
+        if ctx.input(|i| !i.pointer.any_down()) {
+            self.settle(&mut p);
+        }
+        if widgets {
+            close = true;
+            self.view.edit = true;
+            self.view.open = None;
+            self.close_trim();
+        }
+        self.prefs = Some(p);
+        if close {
+            self.close_settings();
+        }
+    }
+    fn listen(&mut self, ctx: &egui::Context, p: &mut Prefs, slot: Slot) {
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((physical_key.unwrap_or(*key), *modifiers))
+                    .filter(|(key, _)| !is_modifier(*key)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = pressed else {
+            return;
+        };
+        let old = p.key(slot).clone();
+        if matches!(key, Key::Backspace | Key::Delete) && modifiers.is_none() {
+            // Without this key there would be no way back except the tray.
+            if slot != Slot::Menu {
+                p.key(slot).clear();
+            }
+        } else if let Some(text) = combination(key, modifiers) {
+            *p.key(slot) = text;
+        } else {
+            p.error = tr(
+                "Добавь Ctrl или Alt, либо возьми клавишу F1–F12",
+                "Add Ctrl or Alt, or use F1–F12",
+            )
+            .into();
+            return;
+        }
+        p.error.clear();
+        if let Err(e) = p.draft.checked_keys() {
+            p.error = e;
+            *p.key(slot) = old;
+        }
+        p.capture = None;
+        self.bind();
+    }
+    /// Apply everything that does not restart recording.
+    fn settle(&mut self, p: &mut Prefs) {
+        if p.capture.is_some() || self.smoke.is_some() {
+            return;
+        }
+        let mut next = p.draft.clone();
+        next.keep_video(&self.cfg);
+        next.paused = self.cfg.paused;
+        if next == self.cfg || p.refused.as_ref() == Some(&next) {
+            return;
+        }
+        match self.apply(next.clone()) {
+            Ok(()) => {
+                p.error.clear();
+                p.refused = None;
+            }
+            Err(e) => {
+                // A taken shortcut goes back to the one that works.
+                if next.keys() != self.cfg.keys() {
+                    p.draft.binds.clone_from(&self.cfg.binds);
+                    p.draft
+                        .options
+                        .mic_key
+                        .clone_from(&self.cfg.options.mic_key);
+                    p.draft
+                        .options
+                        .menu_key
+                        .clone_from(&self.cfg.options.menu_key);
+                }
+                p.error = e;
+                p.refused = Some(next);
+            }
+        }
+    }
+    fn general(&mut self, ui: &mut Ui, p: &mut Prefs) {
+        op(ui, tr("Язык", "Language"), "", |ui| {
+            choose(
+                ui,
+                &mut p.draft.english,
+                &[(false, "Русский"), (true, "English")],
+            );
+        });
+        op(
+            ui,
+            tr("Запускать вместе с Windows", "Start with Windows"),
+            tr("Появится в трее", "Appears in the tray"),
+            |ui| {
+                let mut on = self.startup_enabled;
+                if look::switch(ui, &mut on).changed() {
+                    match crate::startup::set(on) {
+                        Ok(()) => {
+                            self.startup_enabled = on;
+                            p.error.clear();
+                        }
+                        Err(e) => p.error = e.to_string(),
+                    }
+                }
+            },
+        );
+        op(
+            ui,
+            tr("Начинать запись при запуске", "Record at launch"),
+            tr(
+                "Если выключить, останется как было в прошлый раз",
+                "When off, the last state is kept",
+            ),
+            |ui| {
+                look::switch(ui, &mut p.draft.options.record_on_start);
+            },
+        );
+        op(
+            ui,
+            tr(
+                "Показывать панель на трансляциях",
+                "Show the panel in streams",
+            ),
+            tr(
+                "До перезапуска. Попадёт и в твои клипы",
+                "Until restart. Also appears in your clips",
+            ),
+            |ui| {
+                let mut on = self.overlay_capture == OverlayCapture::Shared;
+                if look::switch(ui, &mut on).changed() {
+                    let mode = if on {
+                        OverlayCapture::Shared
+                    } else {
+                        OverlayCapture::Hidden
+                    };
+                    match mode.apply(self.hwnd) {
+                        Ok(mode) => self.overlay_capture = mode,
+                        Err(e) => p.error = e.to_string(),
+                    }
+                }
+            },
+        );
+        let state = match (&p.report, p.pending.is_some()) {
+            (_, true) => tr("Проверяю…", "Checking…").to_owned(),
+            (None, _) => tr("FFmpeg и захват звука", "FFmpeg and audio capture").into(),
+            (Some(r), _) => match (r.video_warning(), r.loopback_error) {
+                (Some(w), _) => w.into(),
+                (None, Some(code)) => tr_format!(
+                    "Звук приложений недоступен, 0x{:08X}",
+                    "App audio unavailable, 0x{:08X}",
+                    code
+                ),
+                (None, None) => tr_format!(
+                    "Всё работает. FFmpeg {}, Windows {}",
+                    "All good. FFmpeg {}, Windows {}",
+                    r.ffmpeg
+                        .as_deref()
+                        .unwrap_or("–")
+                        .split('-')
+                        .next()
+                        .unwrap_or("–"),
+                    r.build.unwrap_or(0)
+                ),
+            },
+        };
+        let mut check = false;
+        op(
+            ui,
+            tr("Совместимость", "Compatibility"),
+            &state,
+            |ui| {
+                ui.add_enabled_ui(p.pending.is_none(), |ui| {
+                    check = look::button(ui, tr("Проверить", "Check"), false).clicked();
+                });
+            },
+        );
+        if check {
+            p.diagnose(ui.ctx());
+        }
+        let sub = if p.confirm {
+            tr(
+                "Сбросятся и клавиши, и виджеты",
+                "Shortcuts and widgets reset too",
+            )
+        } else {
+            ""
+        };
+        op(
+            ui,
+            tr("Сброс настроек", "Reset settings"),
+            sub,
+            |ui| {
+                if p.confirm {
+                    if look::button(ui, tr("Да, сбросить", "Yes, reset"), false).clicked()
+                    {
+                        p.draft = Settings {
+                            paused: self.cfg.paused,
+                            ..Default::default()
+                        };
+                        p.confirm = false;
+                    }
+                    ui.add_space(8.);
+                    if look::button(ui, tr("Отмена", "Cancel"), false).clicked() {
+                        p.confirm = false;
+                    }
+                } else if look::button(ui, tr("Сбросить", "Reset"), false).clicked() {
+                    p.confirm = true;
+                }
+            },
+        );
+        if look::row(
+            ui,
+            Icon::Folder,
+            look::dim(),
+            tr("Журнал и настройки", "Log and settings"),
+            tr("Открыть папку", "Open folder"),
+            End::Icon(Icon::Out),
+        )
+        .clicked()
+            && let Some(dir) = crate::prefs().parent()
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+    }
+}
+#[test]
+fn capabilities_are_specific_to_adapter_and_rate_mode() {
+    let mut support = Support::default();
+    assert_eq!(support.codecs(false, None), [None; 3]);
+    support.0[0] = [[Some(false); 3]; 3];
+    support.0[0][Backend::Qsv as usize][Codec::Hevc as usize] = Some(true);
+    assert_eq!(
+        support.codecs(false, None),
+        [Some(false), Some(true), Some(false)]
+    );
+    assert_eq!(support.codecs(false, Some(Backend::Amf)), [Some(false); 3]);
+    assert_eq!(support.codecs(true, None), [None; 3]);
+}
+#[test]
+fn pressed_keys_become_shortcuts() {
+    use egui::Modifiers as M;
+    let alt = M {
+        alt: true,
+        ..M::NONE
+    };
+    let all = M {
+        ctrl: true,
+        alt: true,
+        shift: true,
+        ..M::NONE
+    };
+    assert_eq!(combination(Key::Backslash, alt).unwrap(), "Alt+\\");
+    assert_eq!(combination(Key::F9, M::NONE).unwrap(), "F9");
+    assert_eq!(combination(Key::K, all).unwrap(), "Ctrl+Alt+Shift+K");
+    assert_eq!(combination(Key::K, M::NONE), None);
+    assert!(is_modifier(Key::ControlLeft) && is_modifier(Key::ShiftRight) && !is_modifier(Key::A));
+    // Every key the window can report either parses or is refused, never saved broken.
+    for key in Key::ALL {
+        if let Some(s) = combination(*key, alt) {
+            assert!(s.parse::<global_hotkey::hotkey::HotKey>().is_ok(), "{s}");
+        }
+    }
+    for key in [
+        Key::Num1,
+        Key::Home,
+        Key::Space,
+        Key::ArrowUp,
+        Key::Comma,
+        Key::PageDown,
+    ] {
+        assert!(combination(key, alt).is_some(), "{key:?}");
     }
 }

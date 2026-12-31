@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub struct Samples {
     words: Arc<[i16]>,
     count: usize,
+    peak: u16,
     bits: u8,
     mono: bool,
 }
@@ -44,6 +45,7 @@ impl Samples {
         Self {
             words,
             count: input.len(),
+            peak,
             bits,
             mono,
         }
@@ -52,6 +54,11 @@ impl Samples {
     /// Logical interleaved sample count, including both channels.
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    /// Loudest absolute sample of the packet.
+    pub fn peak(&self) -> u16 {
+        self.peak
     }
 
     pub fn bytes(&self) -> usize {

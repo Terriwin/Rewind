@@ -13,6 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub const WIDTH: usize = 960;
 pub struct Request {
     pub left: Clip,
     pub right: Option<Clip>,
@@ -51,7 +52,7 @@ impl Player {
     pub fn spawn(ctx: egui::Context, req: Request, origin: usize) -> Self {
         let view = Arc::new(Mutex::new(View::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let height = if req.right.is_some() { 180 } else { 360 };
+        let height = if req.right.is_some() { 270 } else { 540 };
         let player = Self {
             view: view.clone(),
             stop: stop.clone(),
@@ -116,7 +117,7 @@ fn run(
             "-i",
             &p.path,
             "-filter_complex",
-            &capture::panorama(320, 180, 30, 1, [req.left.clock(), right.clock()]),
+            &capture::panorama(480, 270, 30, 1, [req.left.clock(), right.clock()]),
             "-map",
             "[wide]",
         ]);
@@ -127,7 +128,10 @@ fn run(
         } else {
             String::new()
         };
-        cmd.args(["-vf", &format!("{clock}fps=30,{}", capture::fit(640, 360))]);
+        cmd.args([
+            "-vf",
+            &format!("{clock}fps=30,{}", capture::fit(WIDTH as u32, 540)),
+        ]);
     }
     let frames = if req.play { req.ticks * 3 } else { 1 };
     let mut child = Decoder(
@@ -165,7 +169,7 @@ fn run(
     let (tx, rx) = mpsc::sync_channel(3);
     thread::spawn(move || {
         loop {
-            let mut frame = vec![0; 640 * height * 3];
+            let mut frame = vec![0; WIDTH * height * 3];
             if output.read_exact(&mut frame).is_err() || tx.send(frame).is_err() {
                 break;
             }
@@ -347,7 +351,7 @@ pub mod tests {
             loop {
                 let mut v = player.view.lock().unwrap();
                 if let Some(f) = v.frame.take() {
-                    assert_eq!(f.len(), 640 * player.height * 3);
+                    assert_eq!(f.len(), WIDTH * player.height * 3);
                     frames += 1;
                 }
                 if v.done {

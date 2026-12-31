@@ -68,6 +68,20 @@ fn check_movie(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Bytes the user can still write where clips go, even before the folder exists.
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|p| p.is_dir())?;
+    let mut free = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide(there).as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
 pub struct Batch {
     stage: PathBuf,
     files: Vec<(PathBuf, PathBuf)>,

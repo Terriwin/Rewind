@@ -1,19 +1,21 @@
 #![windows_subsystem = "windows"]
 #[macro_use]
 mod language;
-mod bridge;
+mod apply;
 mod budget;
 mod buffer;
 mod capture;
+mod clips;
 mod compat;
 mod display;
 mod editor;
 mod encoder;
+mod game;
 mod hardware_check;
 mod health;
 mod journal;
+mod look;
 mod metrics;
-mod mixer;
 mod notify;
 mod options;
 mod panel;
@@ -21,8 +23,8 @@ mod pcm;
 mod preferences;
 mod profile;
 mod publication;
+mod smoke;
 mod startup;
-mod widget;
 use buffer::Clip;
 use capture::Recorder;
 use eframe::egui::{self, ViewportCommand as V};
@@ -47,6 +49,20 @@ enum OverlayCapture {
     Hidden,
     Shared,
     Unknown,
+}
+/// Keep a shown window off the screen until it has something to show. Windows would
+/// otherwise present its blank surface first, a white flash over the whole monitor.
+fn cloak(hwnd: isize, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let value = i32::from(on);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_CLOAK as u32,
+            (&raw const value).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
 }
 impl OverlayCapture {
     fn apply(self, hwnd: isize) -> std::io::Result<Self> {
@@ -122,6 +138,8 @@ struct Settings {
     binds: [String; 2],
     #[serde(default)]
     options: options::Options,
+    #[serde(default)]
+    panel: panel::Design,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -136,6 +154,7 @@ impl Default for Settings {
             quick: display::detect().primary,
             binds: Default::default(),
             options: Default::default(),
+            panel: Default::default(),
         }
     }
 }
@@ -149,7 +168,11 @@ impl Settings {
         Self::decode(&data)
     }
     fn decode(data: &[u8]) -> std::io::Result<Self> {
-        let s: Self = serde_json::from_slice(data)?;
+        let mut s: Self = serde_json::from_slice(data)?;
+        s.panel.repair();
+        if s.options.template == options::OLD_TEMPLATE {
+            s.options.template = options::TEMPLATE.into();
+        }
         if s.options.validate().is_err()
             || !(512..=16384).contains(&s.memory_mib)
             || s.quick > 3
@@ -165,6 +188,10 @@ impl Settings {
     }
 
     fn save(&self) -> std::io::Result<()> {
+        // Checks run on made-up settings that must never reach the player's profile.
+        if std::env::args().any(|a| a == "--self-test" || a == "--benchmark-video") {
+            return Ok(());
+        }
         profile::save(&prefs(), self, profile::portable_dir().is_some())
     }
 }
@@ -177,13 +204,27 @@ enum Event {
     Pause,
     Quick,
     Exit,
-    Done(String, bool),
+    Done(notify::Toast),
     OpenPreferences,
-    Preference(u32, bridge::Request),
-    PreferencesClosed(u32),
+    Space(u64),
+    Clips(Vec<clips::Clip>),
     Thumb(u64, usize, Vec<u8>),
 }
 const MAX_QUEUE: usize = 4;
+/// The last seconds before now, by capture time, on every display and part.
+fn latest(mut pieces: [Vec<Clip>; 2], seconds: usize) -> [Vec<Clip>; 2] {
+    let ends = pieces.iter().flatten().filter_map(|c| c.0.last());
+    if let Some(end) = ends.map(|s| s.end).max() {
+        let span = Duration::from_secs(seconds as u64) - Duration::from_millis(500);
+        for c in pieces.iter_mut().flatten() {
+            c.0.retain(|s| end.saturating_duration_since(s.end) < span);
+        }
+        for list in &mut pieces {
+            list.retain(|c| !c.0.is_empty());
+        }
+    }
+    pieces
+}
 /// What one quick save writes. `wide` joins exactly two equal clips.
 fn quick_parts(which: usize, mut pieces: [Vec<Clip>; 2]) -> (Vec<(usize, Clip)>, bool) {
     // Seconds around a brief mode switch are noise unless nothing else exists.
@@ -291,6 +332,19 @@ fn quick_save_keeps_everything() {
     let game = || vec![clip(0, 280), clip(281, 282), clip(283, 300)];
     assert_eq!(plan(0, game(), vec![]).0, [(0, 280), (0, 17)]);
     assert_eq!(plan(0, vec![clip(0, 1)], vec![]).0, [(0, 1)]);
+    let sizes = |p: [Vec<Clip>; 2]| p.map(|l| l.iter().map(|c| c.0.len()).collect::<Vec<_>>());
+    assert_eq!(
+        sizes(latest([game(), full()], 30)),
+        [vec![10, 1, 17], vec![30]]
+    );
+    assert_eq!(
+        sizes(latest([full(), vec![clip(0, 240)]], 30)),
+        [vec![30], vec![]]
+    );
+    assert_eq!(
+        sizes(latest([vec![], vec![clip(0, 5)]], 30)),
+        [vec![], vec![5]]
+    );
 }
 struct App {
     watches: [health::Watch; 2],
@@ -298,7 +352,6 @@ struct App {
     monitoring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     benchmark: bool,
     monitor: Option<metrics::Monitor>,
-    show_resources: bool,
     startup_enabled: bool,
     hide_after_paint: bool,
     context: egui::Context,
@@ -306,7 +359,6 @@ struct App {
     engine: Option<audio::Engine>,
     pinned: audio::Snapshot,
     omit: std::collections::BTreeSet<String>,
-    mixing: bool,
     layout: display::Layout,
     live_layout: display::Layout,
     _tray: TrayIcon,
@@ -316,7 +368,14 @@ struct App {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     cfg: Settings,
-    preferences: Option<bridge::Bridge>,
+    prefs: Option<preferences::Prefs>,
+    view: panel::View,
+    game: Option<String>,
+    focused: bool,
+    grace: Option<Instant>,
+    hidden_at: Option<Instant>,
+    // Frames painted since the window was asked to appear, while it is still cloaked.
+    cloaked: Option<u8>,
     rec: [Option<Recorder>; 2],
     frozen: [Clip; 2],
     // The same moments on both displays, for two-screen selections only.
@@ -327,20 +386,14 @@ struct App {
     chosen: usize,
     start: usize,
     end: usize,
-    available: usize,
     visible: bool,
-    status: String,
     thumbs: [Option<egui::TextureHandle>; 2],
     generation: u64,
-    seek: Option<Instant>,
     busy: bool,
     queue: std::collections::VecDeque<Job>,
     hwnd: isize,
     overlay_capture: OverlayCapture,
-    follow: bool,
-    tail: bool,
-    smoke: Option<Instant>,
-    checked: bool,
+    smoke: Option<smoke::Smoke>,
 }
 fn post(ctx: &egui::Context, tx: &Sender<Event>, event: Event) {
     let _ = tx.send(event);
@@ -351,13 +404,21 @@ impl App {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let ctx = cc.egui_ctx.clone();
+        look::install(&ctx);
         let hwnd = match cc.window_handle()?.as_raw() {
             RawWindowHandle::Win32(w) => w.hwnd.get(),
             _ => return Err("Expected a Win32 overlay window".into()),
         };
-        let overlay_capture = OverlayCapture::Hidden
+        // The self-test draws only synthetic content, which design checks may capture.
+        let overlay_capture = if std::env::args().any(|a| a == "--self-test") {
+            OverlayCapture::Shared
+        } else {
+            OverlayCapture::Hidden
+        };
+        let overlay_capture = overlay_capture
             .apply(hwnd)
             .unwrap_or(OverlayCapture::Unknown);
+        cloak(hwnd, true);
         let (tx, rx) = mpsc::channel();
         let menu = Menu::new();
         let mut items = Vec::new();
@@ -365,7 +426,7 @@ impl App {
             ("show", "Rewind    Alt + \\"),
             (
                 "pause",
-                crate::language::tr("Пауза / Продолжить", "Pause / Resume"),
+                crate::language::tr("Включить / выключить откаты", "Turn replays on / off"),
             ),
             (
                 "quick",
@@ -408,7 +469,7 @@ impl App {
             )
         }));
         let keys = GlobalHotKeyManager::new()?;
-        let mut status = String::new();
+        let mut trouble = None;
         let (c, t) = (ctx.clone(), tx.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state == HotKeyState::Pressed {
@@ -416,9 +477,7 @@ impl App {
                 c.request_repaint();
             }
         }));
-        let smoke = std::env::args()
-            .any(|a| a == "--self-test")
-            .then(Instant::now);
+        let smoke = smoke::Smoke::from_args();
         let benchmark = smoke.is_none() && std::env::args().any(|a| a == "--benchmark-video");
         let cfg: Settings = if benchmark {
             let primary = display::detect().primary;
@@ -439,23 +498,31 @@ impl App {
             }
         } else {
             match profile::open() {
-                Ok((cfg, recovered)) => {
+                Ok((mut cfg, recovered)) => {
+                    if !recovered && cfg.options.record_on_start {
+                        cfg.paused = false;
+                    }
                     if recovered {
                         language::set(cfg.english);
-                        status = crate::language::tr(
-                            "Настройки восстановлены из копии. Запись на паузе.",
-                            "Settings restored from backup. Recording paused.",
-                        )
-                        .into();
+                        trouble = Some((
+                            crate::language::tr(
+                                "Настройки восстановлены из копии",
+                                "Settings restored from backup",
+                            ),
+                            crate::language::tr("Откаты выключены", "Replays are off").to_owned(),
+                        ));
                         journal::write("profile restored on pause");
                     }
                     cfg
                 }
                 Err(e) => {
-                    status = tr_format!(
-                        "Ошибка настроек • запись приостановлена: {e}",
-                        "Settings error • capture paused: {e}"
-                    );
+                    trouble = Some((
+                        crate::language::tr(
+                            "Настройки не читаются, откаты выключены",
+                            "Settings unreadable, replays are off",
+                        ),
+                        e.to_string(),
+                    ));
                     Settings {
                         paused: true,
                         ..Default::default()
@@ -503,7 +570,6 @@ impl App {
             monitoring,
             benchmark,
             monitor: None,
-            show_resources: false,
             startup_enabled,
             hide_after_paint: tray_mode,
             context: ctx.clone(),
@@ -516,7 +582,16 @@ impl App {
             extra: vec![],
             tx,
             rx,
-            preferences: None,
+            prefs: None,
+            view: panel::View {
+                opened: Some(Instant::now()),
+                ..Default::default()
+            },
+            game: None,
+            focused: false,
+            grace: None,
+            hidden_at: None,
+            cloaked: Some(0),
             cfg,
             rec: Default::default(),
             frozen: Default::default(),
@@ -527,28 +602,29 @@ impl App {
             chosen: 0,
             start: 0,
             end: 0,
-            available: 0,
             visible: !tray_mode,
             engine: None,
             pinned: Default::default(),
             omit: Default::default(),
-            mixing: false,
-            status,
             thumbs: Default::default(),
             generation: 0,
-            seek: None,
             busy: false,
             queue: Default::default(),
-            follow: true,
-            tail: false,
             smoke,
-            checked: false,
             hwnd,
             overlay_capture,
         };
         a.translate();
         a.bind();
         a.restart();
+        if let Some((title, detail)) = trouble {
+            a.warn(title, detail);
+        }
+        if a.visible && a.smoke.is_none() {
+            a.remember_game();
+            a.cover();
+            a.refresh(&ctx);
+        }
         Ok(a)
     }
     fn translate(&mut self) {
@@ -557,7 +633,7 @@ impl App {
         self.live_layout = display::layout(self.live_layout.modes);
         self.items[0].set_text(format!("Rewind    {}", self.cfg.options.menu_key));
         for (item, label) in self.items.iter().skip(1).zip([
-            crate::language::tr("Пауза / Продолжить", "Pause / Resume"),
+            crate::language::tr("Включить / выключить откаты", "Turn replays on / off"),
             crate::language::tr("Сохранить откат", "Save replay"),
             crate::language::tr("Настройки", "Settings"),
             crate::language::tr("Выйти", "Exit"),
@@ -565,10 +641,43 @@ impl App {
             item.set_text(label);
         }
     }
-    fn bind(&mut self) {
-        for h in self.extra.drain(..).flatten() {
+    fn unbind(&mut self) {
+        for h in self.extra.iter_mut().filter_map(Option::take) {
             let _ = self.keys.unregister(h);
         }
+    }
+    /// Short notice at the top right. Always shown as an answer to a visible panel.
+    fn say(&self, title: &str, detail: impl Into<String>, tone: notify::Tone) {
+        if self.smoke.is_none() && !self.benchmark && (self.visible || self.cfg.options.notify) {
+            notify::show(self.toast(title, detail.into(), tone));
+        }
+    }
+    fn toast(&self, title: &str, detail: String, tone: notify::Tone) -> notify::Toast {
+        notify::Toast {
+            title: title.into(),
+            detail,
+            tone,
+            clear: self.cfg.panel.clear,
+            shared: self.overlay_capture == OverlayCapture::Shared,
+        }
+    }
+    fn warn(&self, title: &str, detail: impl Into<String>) {
+        self.say(title, detail, notify::Tone::Warn);
+    }
+    fn persist(&mut self) {
+        if self.smoke.is_none()
+            && let Err(e) = self.cfg.save()
+        {
+            self.warn(
+                crate::language::tr("Настройки не сохранились", "Settings not saved"),
+                e.to_string(),
+            );
+        }
+    }
+    fn bind(&mut self) {
+        self.unbind();
+        self.extra.clear();
+        self.view.unbound = None;
         if self.smoke.is_some() || self.benchmark {
             self.extra = vec![None; 4];
             return;
@@ -580,7 +689,7 @@ impl App {
                 .ok()
                 .filter(|h| self.keys.register(*h).is_ok());
             if !s.trim().is_empty() && h.is_none() {
-                self.status = tr_format!("Недоступно сочетание {s}", "Shortcut unavailable: {s}")
+                self.view.unbound = Some(s.trim().replace('+', " + "));
             }
             self.extra.push(h);
         }
@@ -592,16 +701,13 @@ impl App {
         self.pieces = Default::default();
         self.pinned.clear();
         self.omit.clear();
-        self.available = 0;
         self.start = 0;
         self.end = 0;
-        self.thumbs = Default::default();
-        self.generation += 1;
-        self.seek = None;
     }
     fn restart(&mut self) {
         self.clear();
-        self.follow = true;
+        self.thumbs = Default::default();
+        self.generation += 1;
         self.rec = Default::default();
         self.engine = None;
         self.watches = Default::default();
@@ -619,7 +725,7 @@ impl App {
                 if self.cfg.enabled[i] {
                     match Recorder::start(i, self.cfg.fps[i], self.cfg.qp, self.smoke.is_some()) {
                         Ok(r) => self.rec[i] = Some(r),
-                        Err(e) => self.status = e,
+                        Err(e) => eprintln!("{e}"),
                     }
                 }
             }
@@ -634,51 +740,39 @@ impl App {
             engine.update(self.cfg.sound.clone());
         }
         let on = self.cfg.sound.mic;
-        self.reply(bridge::Reply::Mic(on));
-        self.status = if on {
-            crate::language::tr("Микрофон включён", "Microphone on")
-        } else {
-            crate::language::tr("Микрофон выключен", "Microphone off")
+        if let Some(p) = &mut self.prefs {
+            p.draft.sound.mic = on;
         }
-        .into();
-        if let Err(e) = self.cfg.save() {
-            self.status = e.to_string();
-        }
+        self.persist();
         if !self.visible {
-            notify::show(
-                self.hwnd,
-                "Rewind",
-                &self.status,
-                false,
-                self.cfg.options.notify,
+            self.say(
+                if on {
+                    crate::language::tr("Микрофон включён", "Microphone on")
+                } else {
+                    crate::language::tr("Микрофон выключен", "Microphone off")
+                },
+                "",
+                notify::Tone::Info,
             );
         }
     }
     fn pause(&mut self) {
         self.cfg.paused = !self.cfg.paused;
-        self.status = if self.cfg.paused {
-            crate::language::tr(
-                "Запись на паузе. История очищена",
-                "Recording paused. History cleared",
-            )
-            .into()
-        } else {
-            crate::language::tr("Запись продолжается", "Recording resumed").into()
-        };
         self.restart();
-        if self.smoke.is_none()
-            && let Err(e) = self.cfg.save()
-        {
-            self.status = e.to_string()
-        }
-        if !self.visible && self.smoke.is_none() {
-            notify::show(
-                self.hwnd,
-                "Rewind",
-                &self.status,
-                false,
-                self.cfg.options.notify,
-            );
+        self.persist();
+        if !self.visible {
+            let (title, detail) = if self.cfg.paused {
+                (
+                    crate::language::tr("Откаты выключены", "Replays off"),
+                    crate::language::tr("История очищена", "History cleared"),
+                )
+            } else {
+                (
+                    crate::language::tr("Откаты включены", "Replays on"),
+                    crate::language::tr("Буфер снова наполняется", "The buffer is filling again"),
+                )
+            };
+            self.say(title, detail, notify::Tone::Info);
         }
     }
     /// Clips already requested are written before the process ends. Asking
@@ -704,15 +798,10 @@ impl App {
             "Rewind • сохраняет клипы перед выходом",
             "Rewind • saving clips before exit",
         )));
-        notify::show(
-            self.hwnd,
-            "Rewind",
-            crate::language::tr(
-                "Закроюсь, когда сохраню клипы. Нажми «Выйти» ещё раз, чтобы закрыть сразу.",
-                "Closing after your clips are saved. Choose Exit again to close now.",
-            ),
-            false,
-            self.cfg.options.notify,
+        self.say(
+            crate::language::tr("Сохраняю клипы и закрываюсь", "Saving clips, then closing"),
+            crate::language::tr("«Выйти» ещё раз закроет сразу", "Exit again closes now"),
+            notify::Tone::Info,
         );
     }
     /// The live buffer, or the one left by an interrupted encoder.
@@ -725,6 +814,12 @@ impl App {
     fn clip(&self, i: usize) -> Clip {
         self.ring(i)
             .map(|r| r.lock().unwrap().snapshot())
+            .unwrap_or_default()
+    }
+    fn live_audio(&self) -> audio::Snapshot {
+        self.engine
+            .as_ref()
+            .map(audio::Engine::snapshot)
             .unwrap_or_default()
     }
     /// Separate streams of one display, oldest first. Usually just one.
@@ -746,7 +841,6 @@ impl App {
     }
     fn freeze(&mut self) {
         self.clear();
-        self.tail = false;
         self.layout = display::layout(self.live_layout.modes);
         self.pieces = [self.pieces(0), self.pieces(1)];
         // Opening the overlay can itself switch the resolution of a game, so
@@ -757,15 +851,34 @@ impl App {
         });
         self.paired = buffer::pair(self.frozen.clone());
         self.pinned = self.live_audio();
-        self.available = self.frozen.iter().map(|c| c.0.len()).max().unwrap_or(0);
-        let p = self.layout.primary;
-        self.chosen = if self.frozen[p].0.is_empty() {
-            1 - p
-        } else {
-            p
+        let both = self.paired.iter().all(|c| !c.0.is_empty());
+        self.chosen = match self.cfg.quick {
+            q @ 2.. if both => q,
+            q => {
+                let first = if q < 2 { q } else { self.layout.primary };
+                if self.frozen[first].0.is_empty() {
+                    1 - first
+                } else {
+                    first
+                }
+            }
         };
-        self.end = self.frozen[self.chosen].0.len() * 10;
-        self.seek = Some(Instant::now());
+        self.end = self.len() * 10;
+        self.start = self.end.saturating_sub(self.cfg.options.last * 10);
+    }
+    /// Show another display in the editor, keeping the distance to the present.
+    fn select(&mut self, i: usize) {
+        let before = self.len() * 10;
+        self.chosen = i;
+        let after = self.len() * 10;
+        self.start = after
+            .saturating_sub(before - self.start)
+            .min(after.saturating_sub(1));
+        self.end = after
+            .saturating_sub(before - self.end)
+            .max(self.start + 1)
+            .min(after);
+        self.edit();
     }
     /// Position of the shown part and the number of parts for one display.
     fn piece(&self, i: usize) -> (usize, usize) {
@@ -781,37 +894,9 @@ impl App {
         }
         self.frozen[i] = self.pieces[i][(at + 1) % count].clone();
         self.paired = buffer::pair(self.frozen.clone());
-        self.editor = Default::default();
-        self.follow = false;
-        self.tail = false;
         self.start = 0;
         self.end = self.len() * 10;
-        self.seek = Some(Instant::now());
-    }
-    fn preview(&mut self, ctx: &egui::Context) {
-        self.seek = None;
-        self.generation += 1;
-        for i in 0..2 {
-            let clip = &self.clips()[i];
-            let n = clip.0.len();
-            if n == 0 {
-                continue;
-            }
-            let idx = n
-                .saturating_sub(self.len().saturating_sub(if self.tail {
-                    self.end.saturating_sub(1) / 10
-                } else {
-                    self.start / 10
-                }))
-                .min(n - 1);
-            let part = clip.range(idx, idx + 1);
-            let (t, c, g) = (self.tx.clone(), ctx.clone(), self.generation);
-            thread::spawn(move || {
-                if let Ok(v) = capture::preview(part) {
-                    post(&c, &t, Event::Thumb(g, i, v))
-                }
-            });
-        }
+        self.edit();
     }
     fn len(&self) -> usize {
         if self.chosen >= 2 {
@@ -825,24 +910,23 @@ impl App {
             return;
         }
         if self.busy && self.queue.len() >= MAX_QUEUE {
-            self.status = crate::language::tr(
-                "Откат не сохранён. Очередь сохранения заполнена",
-                "Replay not saved. The save queue is full",
-            )
-            .into();
-            if !self.visible {
-                notify::show(
-                    self.hwnd,
-                    "Rewind",
-                    &self.status,
-                    false,
-                    self.cfg.options.notify,
-                );
-            }
+            self.warn(
+                crate::language::tr("Откат не сохранён", "Replay not saved"),
+                crate::language::tr("Очередь сохранения заполнена", "The save queue is full"),
+            );
             return;
         }
+        if quick && !self.visible {
+            self.remember_game();
+        }
         let (parts, wide) = if quick {
-            quick_parts(self.cfg.quick, [self.pieces(0), self.pieces(1)])
+            quick_parts(
+                self.cfg.quick,
+                latest(
+                    [self.pieces(0), self.pieces(1)],
+                    self.cfg.options.last.min(self.cfg.options.seconds),
+                ),
+            )
         } else {
             let n = self.len();
             if self.start >= self.end || self.end > n * 10 {
@@ -859,28 +943,21 @@ impl App {
             (parts, self.chosen == 3)
         };
         if parts.is_empty() {
-            self.status = if self.cfg.paused {
-                crate::language::tr(
-                    "Откат не сохранён. Запись на паузе",
-                    "Replay not saved. Recording paused",
-                )
-            } else {
-                crate::language::tr(
-                    "Нет записи с выбранного экрана",
-                    "No recording for the selected screen",
-                )
-            }
-            .into();
-            if quick && !self.visible {
-                notify::show(
-                    self.hwnd,
-                    "Rewind",
-                    &self.status,
-                    false,
-                    self.cfg.options.notify,
-                );
-            }
+            self.warn(
+                crate::language::tr("Откат не сохранён", "Replay not saved"),
+                if self.cfg.paused {
+                    crate::language::tr("Откаты выключены", "Replays are off")
+                } else {
+                    crate::language::tr(
+                        "Нет записи с выбранного экрана",
+                        "No recording of the selected screen",
+                    )
+                },
+            );
             return;
+        }
+        if quick {
+            self.view.flash = Some(Instant::now());
         }
         let (leading, trailing) = if quick {
             (0, 0)
@@ -938,13 +1015,12 @@ impl App {
             qp,
             fps: self.cfg.fps,
             options,
-            stamp: options::Stamp::now(),
+            stamp: options::Stamp::now(self.game.clone().unwrap_or_else(game::desktop)),
             note,
         };
         if self.busy {
             // The replay is already pinned here. It only waits for the encoder.
             self.queue.push_back(job);
-            self.status = self.saving();
             return;
         }
         self.export(ctx, job);
@@ -977,9 +1053,14 @@ impl App {
             note,
         } = job;
         self.busy = true;
-        self.status = self.saving();
         let longest = parts.iter().map(|(_, c)| c.0.len()).max().unwrap_or(0);
-        let length = editor::stamp(longest * 10 - leading - trailing);
+        let length = (longest * 10 - leading - trailing).div_ceil(10);
+        let done = self.toast(
+            note.as_deref()
+                .unwrap_or(crate::language::tr("Клип сохранён", "Clip saved")),
+            format!("{}, {}", panel::duration(length), stamp.game()),
+            notify::Tone::Done,
+        );
         let (t, c) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let id = SystemTime::now()
@@ -1003,7 +1084,8 @@ impl App {
                     parts.iter().map(|(_, c)| c.0.len()).sum()
                 };
                 let audio = seconds as u64 * 24_000 * lanes as u64;
-                let mut batch = publication::Batch::new(&options.folder(), id, video + audio)?;
+                let mut batch =
+                    publication::Batch::new(&options.target(&stamp), id, video + audio)?;
                 if wide {
                     if parts[0].0 != order[0] {
                         parts.swap(0, 1);
@@ -1055,42 +1137,108 @@ impl App {
                 }
                 batch.publish()
             };
-            let result = run();
-            let saved = result.is_ok();
-            let msg = match result {
-                Ok(()) => match note {
-                    Some(note) => format!("{note} • {length}"),
-                    None => tr_format!("Сохранено • {}", "Saved • {}", length),
-                },
+            let done = match run() {
+                Ok(()) => done,
                 Err(e) => {
                     journal::write("export failed");
-                    e
+                    notify::Toast {
+                        title: crate::language::tr("Клип не сохранился", "Clip not saved").into(),
+                        detail: e
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(120)
+                            .collect(),
+                        tone: notify::Tone::Warn,
+                        ..done
+                    }
                 }
             };
-            post(&c, &t, Event::Done(msg, saved));
+            post(&c, &t, Event::Done(done));
         });
     }
-    fn toggle(&mut self, ctx: &egui::Context) {
+    /// Cover the monitor the player is looking at.
+    fn cover(&self) {
+        use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+        unsafe {
+            let front = GetForegroundWindow();
+            let monitor = MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            let r = info.rcMonitor;
+            // One pixel short: drivers turn an exact fit into opaque full-screen output.
+            SetWindowPos(
+                self.hwnd as _,
+                HWND_TOPMOST,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top - 1,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+    fn reveal(&mut self, ctx: &egui::Context) {
         self.hide_after_paint = false;
-        self.visible = !self.visible;
-        if !self.visible {
-            self.monitor = None;
-            self.show_resources = false;
-        }
-        if self.visible {
+        self.visible = true;
+        self.focused = false;
+        self.hidden_at = None;
+        self.view.opened = Some(Instant::now());
+        self.cloaked = Some(0);
+        cloak(self.hwnd, true);
+        if self.smoke.is_none() {
             self.live_layout = display::detect();
-            self.freeze();
-            self.follow = self.available == 0 || self.smoke.is_some();
-        } else {
-            self.clear()
+            self.remember_game();
+            self.cover();
+            self.refresh(ctx);
+            if self.view.open == Some(panel::Widget::Screen) {
+                self.peek(ctx);
+            }
         }
-        ctx.send_viewport_cmd(V::Visible(self.visible));
-        if self.visible && self.smoke.is_none() {
-            ctx.send_viewport_cmd(V::Focus)
+        ctx.send_viewport_cmd(V::Visible(true));
+        if self.smoke.is_none() {
+            self.focus(ctx);
+        }
+    }
+    /// Leave the screen but keep an unfinished edit for a quick return.
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.visible = false;
+        self.hidden_at = Some(Instant::now());
+        self.monitor = None;
+        self.view.drag = None;
+        self.editor.pause();
+        self.thumbs = Default::default();
+        self.generation += 1;
+        if self
+            .prefs
+            .as_mut()
+            .is_some_and(|p| p.capture.take().is_some())
+        {
+            self.bind();
+        }
+        ctx.send_viewport_cmd(V::Visible(false));
+    }
+    fn toggle(&mut self, ctx: &egui::Context) {
+        if self.visible {
+            self.hide(ctx);
+            self.close_settings();
+            self.view.edit = false;
+            self.clear();
+        } else {
+            self.reveal(ctx);
         }
     }
 }
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         // Keep real clicks and shortcuts from changing the synthetic timeline.
         if self.smoke.is_some() {
@@ -1106,12 +1254,7 @@ impl eframe::App for App {
                 continue;
             }
             // Only finish saving after Exit. Nothing may start recording again.
-            if self.exit != Exit::No
-                && !matches!(
-                    event,
-                    Event::Exit | Event::Done(..) | Event::PreferencesClosed(_)
-                )
-            {
+            if self.exit != Exit::No && !matches!(event, Event::Exit | Event::Done(..)) {
                 continue;
             }
             match event {
@@ -1134,39 +1277,50 @@ impl eframe::App for App {
                 }
                 Event::Show => {
                     self.hide_after_paint = false;
-                    if !self.visible {
-                        self.toggle(ctx)
+                    if self.visible {
+                        self.focus(ctx)
                     } else {
-                        ctx.send_viewport_cmd(V::Focus)
+                        self.reveal(ctx)
                     }
                 }
                 Event::Toggle => self.toggle(ctx),
                 Event::Pause => self.pause(),
                 Event::Quick => self.save(ctx, true),
                 Event::Exit => self.quit(ctx),
-                Event::OpenPreferences => self.open_preferences(),
-                Event::Preference(pid, r) => self.preference_request(pid, r),
-                Event::PreferencesClosed(pid) => {
-                    if self.preferences.as_ref().is_some_and(|b| b.id() == pid) {
-                        self.preferences = None;
-                        ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                Event::OpenPreferences => {
+                    if !self.visible {
+                        self.reveal(ctx);
                     }
+                    self.open_settings();
+                    self.peek(ctx);
                 }
-                Event::Done(msg, saved) => {
-                    let feedback = if saved {
-                        msg.as_str()
-                    } else {
-                        crate::language::tr("Не удалось сохранить клип", "Could not save clip")
-                    };
-                    notify::show(
-                        self.hwnd,
-                        "Rewind",
-                        feedback,
-                        saved && self.cfg.options.chime,
-                        self.cfg.options.notify,
-                    );
+                Event::Space(free) => self.view.space = Some(free),
+                Event::Clips(list) => {
+                    self.view.clips = list
+                        .into_iter()
+                        .map(|c| {
+                            let image = egui::ColorImage::from_rgb(clips::SIZE, &c.pixels);
+                            let name = c.path.display().to_string();
+                            (
+                                c.path,
+                                c.seconds,
+                                ctx.load_texture(name, image, Default::default()),
+                            )
+                        })
+                        .collect()
+                }
+                Event::Done(toast) => {
+                    let saved = toast.tone == notify::Tone::Done;
+                    if saved && self.cfg.options.chime {
+                        notify::chime();
+                    }
+                    if self.visible || self.cfg.options.notify {
+                        notify::show(toast);
+                    }
+                    if self.visible {
+                        self.refresh(ctx);
+                    }
                     self.busy = false;
-                    self.status = msg;
                     self.failed |= !saved;
                     if let Some(job) = self.queue.pop_front() {
                         self.export(ctx, job);
@@ -1197,131 +1351,25 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(V::CancelClose);
             self.quit(ctx);
         }
+        if self.smoke.is_some() {
+            self.smoke_step(ctx);
+        } else if self.visible {
+            match ctx.input(|i| i.viewport().focused) {
+                Some(true) => self.focused = true,
+                Some(false) if self.focused && self.grace.is_none_or(|t| Instant::now() > t) => {
+                    self.focus_lost(ctx)
+                }
+                _ => {}
+            }
+        }
         if self.visible {
-            if self.monitor.is_none() {
-                self.monitor = Some(metrics::Monitor::start());
+            if self.cfg.panel.has(panel::Widget::Load) {
+                self.monitor.get_or_insert_with(metrics::Monitor::start);
+            } else {
+                self.monitor = None;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.toggle(ctx);
-                return;
-            }
-            if !self.cfg.paused && self.follow {
-                let max = self
-                    .rec
-                    .iter()
-                    .flatten()
-                    .map(|r| r.ring.lock().unwrap().stats().0)
-                    .max()
-                    .unwrap_or(0);
-                if max > self.available
-                    || (max > 1
-                        && self.frozen.iter().zip(&self.rec).any(|(c, r)| {
-                            c.0.is_empty()
-                                && r.as_ref()
-                                    .is_some_and(|r| r.ring.lock().unwrap().stats().0 > 0)
-                        }))
-                {
-                    let old = self.thumbs.clone();
-                    self.freeze();
-                    if self.available > 1 && old.iter().all(Option::is_some) {
-                        self.thumbs = old;
-                        self.seek = None;
-                    }
-                }
-            }
-            if let Some(s) = self.smoke {
-                if !self.checked && self.thumbs.iter().all(Option::is_some) && self.available >= 2 {
-                    if !self.mixing && !self.editor.open {
-                        self.follow = false;
-                        self.chosen = 3;
-                        self.start = 2;
-                        self.end = self.len() * 10 - 1;
-                        self.pinned.insert(
-                            "silent.exe".into(),
-                            vec![audio::Packet {
-                                at: self.frozen[0].0[0].end - Duration::from_secs(1),
-                                samples: vec![0; 192000].into(),
-                            }],
-                        );
-                        self.edit();
-                        self.decode(true);
-                        ctx.request_repaint();
-                        return;
-                    }
-                    if self.editor.open {
-                        if self.editor.pos < 9 && s.elapsed().as_secs() < 5 {
-                            ctx.request_repaint_after(Duration::from_millis(30));
-                            return;
-                        }
-                        assert!(self.editor.pos >= 9);
-                        self.editor.pause();
-                        self.editor.open = false;
-                        self.pinned.clear();
-                        self.chosen = self.layout.primary;
-                        self.follow = false;
-                        let at = self.frozen[self.chosen].0[0].end - Duration::from_secs(1);
-                        for name in ["game.exe", "chat.exe", audio::MIC_NAME] {
-                            self.pinned.insert(
-                                name.into(),
-                                vec![audio::Packet {
-                                    at,
-                                    samples: vec![0; 960].into(),
-                                }],
-                            );
-                        }
-                        self.mixing = true;
-                        ctx.request_repaint();
-                        return;
-                    }
-                    self.show_resources =
-                        s.elapsed().as_millis() > 3950 && s.elapsed().as_millis() < 4800;
-                    if s.elapsed().as_millis() < 5000 {
-                        ctx.request_repaint_after(Duration::from_millis(100));
-                        return;
-                    }
-                    assert_eq!(self.pinned.len(), 3);
-                    self.pause();
-                    assert_eq!(self.available, 0);
-                    assert!(self.rec.iter().all(Option::is_none));
-                    assert!(self.frozen.iter().all(|c| c.0.is_empty()));
-                    self.checked = true;
-                    self.mixing = false;
-                    assert!(self.pinned.is_empty() && self.engine.is_none());
-                }
-                if s.elapsed().as_secs() > 6 {
-                    if !self.checked {
-                        for rec in self.rec.iter().flatten() {
-                            eprintln!(
-                                "synthetic recorder {:?}, error {:?}",
-                                rec.ring.lock().unwrap().stats(),
-                                rec.error.lock().unwrap()
-                            );
-                        }
-                        eprintln!(
-                            "available {}, follow {}, paused {}",
-                            self.available, self.follow, self.cfg.paused
-                        );
-                        let code = if self.available < 2 {
-                            21
-                        } else if self.thumbs.iter().any(Option::is_none) {
-                            22
-                        } else if self.editor.open {
-                            23
-                        } else if self.mixing {
-                            24
-                        } else {
-                            25
-                        };
-                        self.rec = Default::default();
-                        std::process::exit(code)
-                    }
-                    ctx.send_viewport_cmd(V::Close)
-                }
-            }
-            if self.seek.is_some_and(|s| Instant::now() >= s) {
-                self.preview(ctx)
-            }
-            ctx.request_repaint_after(Duration::from_millis(if self.mixing { 80 } else { 200 }));
+            let lively = self.view.open == Some(panel::Widget::Audio);
+            ctx.request_repaint_after(Duration::from_millis(if lively { 80 } else { 200 }));
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -1335,18 +1383,27 @@ impl eframe::App for App {
             });
             return;
         }
-        if self.visible {
-            self.panel(ui)
+        if !self.visible {
+            return;
         }
+        if let Some(frames) = &mut self.cloaked {
+            *frames += 1;
+            // Several buffers of the final size were presented before this pass.
+            if *frames > 3 {
+                self.cloaked = None;
+                self.view.opened = Some(Instant::now());
+                cloak(self.hwnd, false);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        self.screen(ui)
     }
 }
 fn main() -> eframe::Result {
     let arg = |flag: &str| std::env::args().any(|a| a == flag);
     if arg("--check-encoders") {
         std::process::exit(hardware_check::run());
-    }
-    if arg("--preferences-child") {
-        return preferences::run();
     }
     if arg("--enable-startup") || arg("--disable-startup") {
         if let Err(e) = startup::set(arg("--enable-startup")) {
@@ -1376,12 +1433,14 @@ fn main() -> eframe::Result {
         std::process::exit(2);
     }
     let opts = eframe::NativeOptions {
-        centered: true,
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([736., 590.])
+            .with_title("Rewind")
+            .with_inner_size([1280., 720.])
+            .with_transparent(true)
+            .with_taskbar(false)
             .with_active(!tray && !arg("--self-test"))
-            .with_mouse_passthrough(arg("--self-test"))
+            .with_mouse_passthrough(arg("--self-test") && !arg("--cover") && !arg("--blink"))
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top(),
@@ -1423,6 +1482,9 @@ fn language_compatibility() {
     let bytes = serde_json::to_vec(&old).unwrap();
     let loaded: Settings = serde_json::from_slice(&bytes).unwrap();
     assert!(loaded.english && loaded.paused);
+    old.options.template = options::OLD_TEMPLATE.into();
+    let moved = Settings::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(moved.options.template, options::TEMPLATE);
 }
 
 #[cfg(test)]

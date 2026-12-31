@@ -1,74 +1,7 @@
-//! The preferences process owns its window only. The recorder owns hotkeys,
-// settings persistence and all capture state. IPC uses inherited pipes.
-use crate::{App, Event, OverlayCapture, Settings, language::tr};
-use eframe::egui;
+//! Validate settings and put them into effect without losing the old ones on failure.
+use crate::{App, Settings, language::tr};
 use global_hotkey::hotkey::HotKey;
-use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, Sender},
-    thread,
-};
 
-#[derive(Serialize, Deserialize)]
-pub enum Request {
-    Apply(Box<Settings>, bool),
-    Share(bool),
-    Startup(bool),
-}
-#[derive(Serialize, Deserialize)]
-pub enum Reply {
-    State(Box<Settings>, bool, bool),
-    Mic(bool),
-    Focus,
-    Shared(bool),
-    Startup(bool),
-    Error(String),
-}
-pub fn send(mut out: impl Write, value: &impl Serialize) -> io::Result<()> {
-    serde_json::to_writer(&mut out, value)?;
-    out.write_all(b"\n")?;
-    out.flush()
-}
-pub struct Bridge {
-    child: Child,
-    tx: Sender<Reply>,
-}
-impl Bridge {
-    pub fn id(&self) -> u32 {
-        self.child.id()
-    }
-    fn open(ctx: egui::Context, tx: Sender<Event>) -> io::Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg("--preferences-child")
-            .creation_flags(0x08000000)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let (writer, rx) = mpsc::channel::<Reply>();
-        thread::spawn(move || {
-            for message in rx {
-                if send(&mut input, &message).is_err() {
-                    break;
-                }
-            }
-        });
-        let pid = child.id();
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if let Ok(request) = serde_json::from_str::<Request>(&line) {
-                    crate::post(&ctx, &tx, Event::Preference(pid, request));
-                }
-            }
-            crate::post(&ctx, &tx, Event::PreferencesClosed(pid));
-        });
-        Ok(Self { child, tx: writer })
-    }
-}
 impl Settings {
     pub fn keys(&self) -> [&str; 4] {
         [
@@ -121,6 +54,19 @@ impl Settings {
         }
         Ok(())
     }
+    /// Take the recording parameters from `other`, leaving everything else.
+    pub fn keep_video(&mut self, other: &Self) {
+        self.options.backend = other.options.backend;
+        self.options.codec = other.options.codec;
+        self.options.cbr = other.options.cbr;
+        self.options.mbps = other.options.mbps;
+        self.enabled = other.enabled;
+        self.fps = other.fps;
+        self.qp = other.qp;
+        if self.validate().is_err() && other.validate().is_ok() {
+            self.quick = other.quick;
+        }
+    }
     pub fn changes_video(&self, other: &Self) -> bool {
         self.options.backend != other.options.backend
             || self.options.codec != other.options.codec
@@ -135,89 +81,12 @@ impl Settings {
     }
 }
 impl App {
-    pub fn reply(&self, r: Reply) {
-        if let Some(window) = &self.preferences {
-            let _ = window.tx.send(r);
-        }
-    }
-    fn current(&self) -> Reply {
-        Reply::State(
-            Box::new(self.cfg.clone()),
-            self.startup_enabled,
-            self.overlay_capture == OverlayCapture::Shared,
-        )
-    }
-    pub fn open_preferences(&mut self) {
-        if self.smoke.is_some() {
-            return;
-        }
-        self.editor.pause();
-        if self.visible {
-            self.context
-                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                    egui::WindowLevel::Normal,
-                ));
-        }
-        if let Some(window) = self.preferences.as_mut()
-            && matches!(window.child.try_wait(), Ok(None))
-        {
-            self.reply(Reply::Focus);
-            return;
-        }
-        match Bridge::open(self.context.clone(), self.tx.clone()) {
-            Ok(window) => {
-                self.preferences = Some(window);
-                self.startup_enabled = crate::startup::enabled().unwrap_or(false);
-                self.reply(self.current());
-            }
-            Err(e) => self.status = e.to_string(),
-        }
-    }
-    pub fn preference_request(&mut self, pid: u32, req: Request) {
-        if self
-            .preferences
-            .as_ref()
-            .is_none_or(|b| b.child.id() != pid)
-        {
-            return;
-        }
-        let reply = match req {
-            Request::Share(shared) => {
-                let mode = if shared {
-                    OverlayCapture::Shared
-                } else {
-                    OverlayCapture::Hidden
-                };
-                match mode.apply(self.hwnd) {
-                    Ok(mode) => {
-                        self.overlay_capture = mode;
-                        Reply::Shared(shared)
-                    }
-                    Err(e) => Reply::Error(e.to_string()),
-                }
-            }
-            Request::Startup(on) => match crate::startup::set(on) {
-                Ok(()) => {
-                    self.startup_enabled = on;
-                    Reply::Startup(on)
-                }
-                Err(e) => Reply::Error(e.to_string()),
-            },
-            Request::Apply(cfg, reset) => match self.apply_preferences(*cfg, reset) {
-                Ok(()) => self.current(),
-                Err(e) => Reply::Error(e),
-            },
-        };
-        self.reply(reply);
-    }
-    fn apply_preferences(&mut self, mut next: Settings, reset: bool) -> Result<(), String> {
+    pub fn apply(&mut self, mut next: Settings) -> Result<(), String> {
         next.paused = self.cfg.paused;
-        if !reset {
-            next.sound.allowed.clone_from(&self.cfg.sound.allowed);
-            next.sound.excluded.clone_from(&self.cfg.sound.excluded);
-        }
         next.validate()?;
-        std::fs::create_dir_all(next.options.folder()).map_err(|e| e.to_string())?;
+        if next.options.folder != self.cfg.options.folder {
+            std::fs::create_dir_all(next.options.folder()).map_err(|e| e.to_string())?;
+        }
         let proposed = next.checked_keys()?;
         // Reserve only new keys first. The old registration survives a failed save.
         let mut added = Vec::new();
@@ -249,6 +118,7 @@ impl App {
             }
         }
         self.extra = proposed;
+        self.view.unbound = None;
         let restart = next.changes_video(&self.cfg);
         let audio = next.sound != self.cfg.sound;
         self.cfg = next;
@@ -258,7 +128,6 @@ impl App {
         } else if audio && let Some(e) = &self.engine {
             e.update(self.cfg.sound.clone());
         }
-        self.status = tr("Настройки сохранены", "Settings saved").into();
         Ok(())
     }
 }
@@ -293,11 +162,19 @@ fn validate_preferences() {
     assert!(s.changes_video(&old));
     s.options.seconds = 1201;
     assert!(s.validate().is_err());
+    s.options.seconds = 60;
+    s.enabled = [true, false];
+    s.quick = 0;
+    let mut old = old;
+    old.quick = 1;
+    s.keep_video(&old);
+    assert!(!s.changes_video(&old) && s.options.seconds == 60);
 }
 
 #[test]
 #[ignore = "Explicit opt-in only: exercise Apply with the real paused Windows profile and restore it"]
 fn profile_apply() {
+    use eframe::egui;
     use winit::platform::windows::EventLoopBuilderExtWindows;
     assert_eq!(
         std::env::var("REWIND_TEST_PROFILE").as_deref(),
@@ -306,8 +183,9 @@ fn profile_apply() {
     assert!(crate::startup::single(true).unwrap(), "Close Rewind first");
     let path = crate::prefs();
     let bytes = std::fs::read(&path).unwrap();
-    let original = Settings::load(&path).unwrap();
+    let mut original = Settings::load(&path).unwrap();
     assert!(original.paused);
+    original.options.record_on_start = false;
     struct Restore(Vec<u8>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -315,6 +193,7 @@ fn profile_apply() {
         }
     }
     let guard = Restore(bytes.clone());
+    original.save().unwrap();
     let opts = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(|b| {
             b.with_any_thread(true);
@@ -341,17 +220,17 @@ fn profile_apply() {
             next.options.mic_key = "Ctrl+Shift+F11".into();
             next.memory_mib = 3072;
             let generation = app.generation;
-            app.apply_preferences(next.clone(), false).unwrap();
+            app.apply(next.clone()).unwrap();
             assert_eq!(generation, app.generation);
             assert!(app.cfg == next && Settings::load(&crate::prefs())? == next);
             assert!(app.extra[2].is_some());
             let mut bad = next.clone();
             bad.binds[0] = next.options.mic_key.clone();
-            assert!(app.apply_preferences(bad, false).is_err());
+            assert!(app.apply(bad).is_err());
             assert!(app.cfg == next && Settings::load(&crate::prefs())? == next);
             next.options.cbr = !next.options.cbr;
             next.paused = false;
-            app.apply_preferences(next.clone(), false).unwrap();
+            app.apply(next.clone()).unwrap();
             next.paused = true;
             assert!(
                 app.generation > generation
@@ -362,14 +241,7 @@ fn profile_apply() {
             app.visible = false;
             app.cfg.options.notify = false;
             app.save(&cc.egui_ctx, true);
-            assert!(
-                !app.busy
-                    && app.status
-                        == tr(
-                            "Откат не сохранён. Запись на паузе",
-                            "Replay not saved. Recording paused"
-                        )
-            );
+            assert!(!app.busy && app.queue.is_empty());
             // Return before entering the event loop so no UI or capture is started.
             Err(std::io::Error::other("profile checks completed").into())
         }),
