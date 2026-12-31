@@ -182,10 +182,10 @@ impl App {
  ui.horizontal(|ui|{
  ui.label(RichText::new(name).strong().color(C::WHITE));
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
- ui.monospace(format!("{:02}:{:02} / 05:00     {}",seconds/60,seconds%60,size(bytes as f64)));
+ ui.monospace(format!("{:02}:{:02} / {:02}:{:02}     {}",seconds/60,seconds%60,self.cfg.options.seconds/60,self.cfg.options.seconds%60,size(bytes as f64)));
  });
  });
- ui.add(egui::ProgressBar::new(seconds as f32/300.).desired_width(670.).desired_height(5.).fill(C::from_gray(204)));
+ ui.add(egui::ProgressBar::new(seconds as f32/self.cfg.options.seconds as f32).desired_width(670.).desired_height(5.).fill(C::from_gray(204)));
  if fresh{
  ui.label(tr_format!("{:.1} FPS   /   {}       {:.2} Мбит/с       Пропуски  {}       Повторы  {}","{:.1} FPS   /   {}       {:.2} Mbps       Dropped  {}       Duplicated  {}",stats.fps,self.cfg.fps[i],stats.mbps,stats.drops,stats.duplicates)).on_hover_text(crate::language::tr("Выход FFmpeg за последний интервал. Пропуски и повторы с начала текущей записи.","Latest FFmpeg output interval. Dropped and duplicate frames since recording started."));
  }else{ui.weak(if stats.at.is_none(){crate::language::tr("Ожидание данных FFmpeg…","Waiting for FFmpeg…")}else{crate::language::tr("Нет свежих кадров","No recent frames")});}

@@ -81,6 +81,7 @@ pub struct State {
     tracks: BTreeMap<String, VecDeque<Packet>>,
     pub bytes: usize,
     pub pcm_bytes: usize,
+    pub seconds: Option<usize>,
 }
 impl State {
     #[cfg(test)]
@@ -120,7 +121,7 @@ impl State {
         self.prune_at(Instant::now());
     }
     fn prune_at(&mut self, now: Instant) {
-        self.evict_before(now - Duration::from_secs(302));
+        self.evict_before(now - Duration::from_secs(self.seconds.unwrap_or(300) as u64 + 2));
     }
     pub fn oldest(&self) -> Option<Instant> {
         self.tracks

@@ -84,6 +84,15 @@ impl Recorder {
         self.child.id()
     }
     pub fn start(index: usize, fps: u32, qp: u32, synthetic: bool) -> Result<Self, String> {
+        Self::with_rate(index, fps, qp, synthetic, None)
+    }
+    pub fn with_rate(
+        index: usize,
+        fps: u32,
+        qp: u32,
+        synthetic: bool,
+        mbps: Option<u32>,
+    ) -> Result<Self, String> {
         let input = if synthetic {
             format!("testsrc2=size=480x270:rate={fps}")
         } else {
@@ -110,18 +119,13 @@ impl Recorder {
         if synthetic {
             c.args(["-preset", "ultrafast", "-sc_threshold", "0"]);
         } else {
-            c.args([
-                "-preset",
-                "p4",
-                "-tune",
-                "ll",
-                "-rc",
-                "constqp",
-                "-qp",
-                &qp.to_string(),
-                "-no-scenecut",
-                "1",
-            ]);
+            c.args(["-preset", "p4", "-tune", "ll", "-no-scenecut", "1"]);
+            if let Some(rate) = mbps {
+                let b = format!("{rate}M");
+                c.args(["-rc", "cbr", "-b:v", &b, "-maxrate", &b, "-bufsize", &b]);
+            } else {
+                c.args(["-rc", "constqp", "-qp", &qp.to_string()]);
+            }
         }
         let mut child = c
             .args([
@@ -333,4 +337,18 @@ fn packet_batches_preserve_gops() {
         clip.write(&mut result).unwrap();
         assert_eq!(result, &data[..14 * 4 * TS]);
     }
+}
+#[test]
+#[ignore = "One live DXGI stream encoded to memory at 12 Mbps"]
+fn live_cbr() {
+    let r = Recorder::with_rate(0, 60, 21, false, Some(12)).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let clip = r.clip();
+    assert!(clip.0.len() >= 3, "{}", r.error.lock().unwrap());
+    println!(
+        "{} segments, {:.2} Mbps",
+        clip.0.len(),
+        r.stats.lock().unwrap().mbps
+    );
+    assert_eq!(preview(clip.last(1)).unwrap().len(), 480 * 270 * 3);
 }

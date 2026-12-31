@@ -153,17 +153,30 @@ impl crate::App {
             let qp = self.cfg.qp;
             if let Some(event) =
                 self.watches[i].tick(&mut self.rec[i], mode, Instant::now(), || {
-                    Recorder::start(i, fps, qp, false)
+                    Recorder::with_rate(
+                        i,
+                        fps,
+                        qp,
+                        false,
+                        self.cfg.options.cbr.then_some(self.cfg.options.mbps[i]),
+                    )
                 })
             {
                 crate::journal::write(&format!("screen {}: {event}", i + 1));
             }
         }
-        let audio = self.engine.as_ref().map(|e| e.state.lock().unwrap());
-        let [a, b] = self
+        let mut audio = self.engine.as_ref().map(|e| e.state.lock().unwrap());
+        let [mut a, mut b] = self
             .rec
             .each_ref()
             .map(|r| r.as_ref().map(|v| v.ring.lock().unwrap()));
+        let seconds = self.cfg.options.seconds;
+        if let Some(state) = audio.as_mut() {
+            state.seconds = Some(seconds);
+        }
+        for ring in [&mut a, &mut b].into_iter().flatten() {
+            ring.set_seconds(seconds);
+        }
         crate::budget::trim([a, b], audio, self.cfg.memory_mib * 1024 * 1024);
     }
 }

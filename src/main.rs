@@ -10,6 +10,7 @@ mod health;
 mod journal;
 mod metrics;
 mod mixer;
+mod options;
 mod panel;
 mod pcm;
 mod publication;
@@ -114,6 +115,8 @@ struct Settings {
     paused: bool,
     quick: usize,
     binds: [String; 2],
+    #[serde(default)]
+    options: options::Options,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -127,6 +130,7 @@ impl Default for Settings {
             paused: false,
             quick: display::detect().primary,
             binds: Default::default(),
+            options: Default::default(),
         }
     }
 }
@@ -138,7 +142,8 @@ impl Settings {
             Err(e) => return Err(e),
         };
         let s: Self = serde_json::from_slice(&data)?;
-        if !(512..=16384).contains(&s.memory_mib)
+        if s.options.validate().is_err()
+            || !(512..=16384).contains(&s.memory_mib)
             || s.quick > 3
             || !s.fps.iter().all(|f| [30, 60].contains(f))
             || !(16..=32).contains(&s.qp)
@@ -602,6 +607,8 @@ impl App {
         let stems = self.cfg.sound.stems;
         let order = self.layout.order;
         let qp = self.cfg.qp;
+        let options = self.cfg.options.clone();
+        let stamp = options::Stamp::now();
         let fps = self.cfg.fps;
         self.busy = true;
         self.status = crate::language::tr("Сохранение…", "Saving…").into();
@@ -624,7 +631,7 @@ impl App {
                     usize::from(mix) + usize::from(stems) * tracks.len()
                 };
                 let audio = (end - start).div_ceil(10) as u64 * 24_000 * lanes as u64 * outputs;
-                let mut batch = publication::Batch::new(&output(), id, video + audio)?;
+                let mut batch = publication::Batch::new(&options.folder(), id, video + audio)?;
                 if which == 3 {
                     if selected[0].0 != order[0] {
                         selected.swap(0, 1);
@@ -633,7 +640,7 @@ impl App {
                     let left = selected.pop().unwrap().1;
                     mux::export(
                         left,
-                        &batch.path(format!("Rewind-{id}-32x9.mp4"))?,
+                        &batch.path(options.available(&stamp, "32x9", false)?)?,
                         &tracks,
                         mix,
                         stems,
@@ -648,7 +655,11 @@ impl App {
                     return batch.publish();
                 }
                 for (i, clip) in selected {
-                    let p = batch.path(format!("Rewind-{id}-{}.mp4", i + 1))?;
+                    let p = batch.path(options.available(
+                        &stamp,
+                        &(i + 1).to_string(),
+                        which == 2,
+                    )?)?;
                     mux::export(
                         clip,
                         &p,
@@ -667,11 +678,7 @@ impl App {
                 batch.publish()
             };
             let msg = match run() {
-                Ok(()) => tr_format!(
-                    "Сохранено • {}  /  Видео\\Rewind",
-                    "Saved • {}  /  Videos\\Rewind",
-                    editor::stamp(end - start)
-                ),
+                Ok(()) => tr_format!("Сохранено • {}", "Saved • {}", editor::stamp(end - start)),
                 Err(e) => {
                     journal::write("export failed");
                     e
@@ -954,9 +961,11 @@ fn remember_pause() {
 fn language_compatibility() {
     let mut json = serde_json::to_value(Settings::default()).unwrap();
     json.as_object_mut().unwrap().remove("english");
+    json.as_object_mut().unwrap().remove("options");
     json.as_object_mut().unwrap().remove("memory_mib");
     let mut old: Settings = serde_json::from_value(json).unwrap();
     assert!(!old.english);
+    assert_eq!(old.options.seconds, 300);
     assert_eq!(old.memory_mib, 4096);
     old.english = true;
     old.paused = true;

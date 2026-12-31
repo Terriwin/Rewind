@@ -23,10 +23,17 @@ pub struct Ring {
     bytes: usize,
     pub(crate) limit: usize,
     last_segment: Option<Instant>,
+    seconds: Option<usize>,
 }
 #[derive(Default, Clone)]
 pub struct Clip(pub Vec<Segment>);
 impl Ring {
+    pub fn set_seconds(&mut self, secs: usize) {
+        self.seconds = Some(secs);
+        while self.full.len() > secs {
+            self.bytes -= self.full.pop_front().unwrap().data.len();
+        }
+    }
     pub fn last_complete(&self) -> Option<Instant> {
         self.last_segment
     }
@@ -51,7 +58,7 @@ impl Ring {
                     data: Arc::from(self.building.as_slice()),
                     end: now,
                 });
-                while self.full.len() > 300
+                while self.full.len() > self.seconds.unwrap_or(300)
                     || self.bytes > (if self.limit == 0 { LIMIT } else { self.limit })
                 {
                     self.bytes -= self.full.pop_front().unwrap().data.len();
@@ -120,6 +127,25 @@ mod tests {
         assert_eq!(r.full.len(), 3);
         assert!(r.building.capacity() <= MAX_SCRATCH);
         assert!(r.full.back().unwrap().data.len() > MAX_SCRATCH);
+    }
+    #[test]
+    fn length_changes_without_reset() {
+        let mut r = Ring::default();
+        r.set_seconds(1200);
+        let mut p = [0u8; TS];
+        p[0] = 0x47;
+        p[1] = 0x40;
+        for _ in 0..1230 {
+            for pid in [0, 1] {
+                p[2] = pid;
+                r.packet(&p, Instant::now()).unwrap();
+            }
+        }
+        let saved = r.snapshot();
+        assert_eq!(saved.0.len(), 1200);
+        r.set_seconds(30);
+        assert_eq!(r.stats(), (30, 31 * 2 * TS));
+        assert_eq!(saved.0.len(), 1200);
     }
     #[test]
     fn bounded_and_pinned() {
