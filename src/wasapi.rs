@@ -97,6 +97,50 @@ pub fn endpoint_id(mic: bool) -> Option<String> {
         value
     }
 }
+pub fn microphones() -> wc::Result<Vec<(String, String)>> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    let _com = Apartment::enter()?;
+    let mut list = Vec::new();
+    unsafe {
+        let collection = devices()?.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        for i in 0..collection.GetCount()? {
+            let item = collection.Item(i)?;
+            let id = item.GetId()?;
+            let key = id.to_string();
+            CoTaskMemFree(Some(id.0.cast()));
+            let label = item
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|props| props.GetValue(&PKEY_Device_FriendlyName))
+                .and_then(|v| PropVariantToStringAlloc(&v))
+                .and_then(|p| {
+                    let name = p.to_string();
+                    CoTaskMemFree(Some(p.0.cast()));
+                    Ok(name?)
+                })
+                .unwrap_or_else(|_| {
+                    format!(
+                        "{} {}",
+                        crate::language::tr("Микрофон", "Microphone"),
+                        i + 1
+                    )
+                });
+            list.push((key?, label));
+        }
+    }
+    Ok(list)
+}
+
+#[test]
+#[ignore = "Read active microphone IDs and open the selected device briefly without saving audio"]
+fn selected_input() {
+    let list = microphones().unwrap();
+    assert!(!list.is_empty());
+    let _com = Apartment::enter().unwrap();
+    let input = Stream::open_input(MIC, &list[0].0).unwrap();
+    drop(input);
+    assert!(Stream::open_input(MIC, "missing-device-for-test").is_err());
+}
+
 pub fn sessions() -> wc::Result<BTreeMap<u32, String>> {
     let mut names = BTreeMap::new();
     let mut result = BTreeMap::new();
@@ -172,9 +216,16 @@ impl Drop for Stream {
     }
 }
 impl Stream {
+    #[cfg(test)]
     pub fn open(pid: u32) -> wc::Result<Self> {
+        Self::open_input(pid, "")
+    }
+    pub fn open_input(pid: u32, mic_id: &str) -> wc::Result<Self> {
         unsafe {
             let client: IAudioClient = match pid {
+                MIC if !mic_id.is_empty() => devices()?
+                    .GetDevice(&wc::HSTRING::from(mic_id))?
+                    .Activate(CLSCTX_ALL, None)?,
                 MIC | SYSTEM => devices()?
                     .GetDefaultAudioEndpoint(if pid == MIC { eCapture } else { eRender }, eConsole)?
                     .Activate(CLSCTX_ALL, None)?,

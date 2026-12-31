@@ -19,6 +19,7 @@ pub enum Mode {
 pub struct Config {
     pub mode: Mode,
     pub mic: bool,
+    pub mic_id: String,
     pub excluded: BTreeSet<String>,
     pub allowed: BTreeSet<String>,
     pub mix: bool,
@@ -29,6 +30,7 @@ impl Default for Config {
         Self {
             mode: Mode::Auto,
             mic: true,
+            mic_id: String::new(),
             excluded: Default::default(),
             allowed: Default::default(),
             mix: true,
@@ -219,7 +221,14 @@ fn run(
                 (SYSTEM, false, cfg.mode == Mode::Simple),
             ] {
                 if enabled
-                    && endpoints.changed(mic, wasapi::endpoint_id(mic))
+                    && endpoints.changed(
+                        mic,
+                        if mic && !cfg.mic_id.is_empty() {
+                            Some(cfg.mic_id.clone())
+                        } else {
+                            wasapi::endpoint_id(mic)
+                        },
+                    )
                     && streams.remove(&id).is_some()
                 {
                     crate::journal::write(if mic {
@@ -266,7 +275,7 @@ fn run(
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
-                match Stream::open(id) {
+                match Stream::open_input(id, &cfg.mic_id) {
                     Ok(s) => {
                         streams.insert(id, (name.clone(), s));
                     }
