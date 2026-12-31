@@ -5,6 +5,7 @@ mod bridge;
 mod budget;
 mod buffer;
 mod capture;
+mod compat;
 mod display;
 mod editor;
 mod health;

@@ -3,6 +3,7 @@ use crate::{
     audio::Mode,
     bridge::{self, Reply, Request},
     buffer::Codec,
+    compat::Report,
     language::{self, tr},
     options::Stamp,
 };
@@ -80,6 +81,9 @@ pub fn run() -> eframe::Result {
                 message: String::new(),
                 error: false,
                 mics: vec![],
+                report: None,
+                pending: None,
+                inputs: None,
                 layout: crate::display::detect(),
                 refresh_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
             };
@@ -89,7 +93,11 @@ pub fn run() -> eframe::Result {
     )
 }
 
+type Devices = Vec<(String, String)>;
 struct Preferences {
+    report: Option<Report>,
+    pending: Option<mpsc::Receiver<Report>>,
+    inputs: Option<mpsc::Receiver<Option<Devices>>>,
     probes: mpsc::Receiver<(usize, bool)>,
     available: [Option<bool>; 3],
     writer: Box<dyn io::Write>,
@@ -173,10 +181,71 @@ impl Preferences {
             self.fail(e.to_string());
         }
     }
-    fn refresh_mics(&mut self) {
-        match thread::spawn(crate::wasapi::microphones).join() {
-            Ok(Ok(devices)) => self.mics = devices,
-            _ => self.fail(tr("Нет списка микрофонов", "Could not list microphones").into()),
+    fn diagnose(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let wake = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Report::check());
+            wake.request_repaint();
+        });
+    }
+    fn refresh_mics(&mut self, ctx: &egui::Context) {
+        if self.inputs.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.inputs = Some(rx);
+        let wake = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(crate::wasapi::microphones().ok());
+            wake.request_repaint();
+        });
+    }
+    fn diagnostics(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            label(ui, tr("Совместимость", "Compatibility"));
+            if self.pending.is_some() {
+                ui.spinner();
+            } else if ui.button(tr("Проверить", "Check")).clicked() {
+                self.diagnose(ui.ctx());
+            }
+        });
+        if let Some(report) = &self.report {
+            let build = report
+                .build
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "—".into());
+            let version = report.ffmpeg.as_deref().unwrap_or("—");
+            ui.weak(tr_format!(
+                "Windows · сборка {build}    FFmpeg · {version}",
+                "Windows · build {build}    FFmpeg · {version}"
+            ));
+            if let Some(warning) = report.video_warning() {
+                ui.colored_label(C::LIGHT_YELLOW, warning);
+            } else {
+                ui.label(tr(
+                    "Захват экрана ddagrab и AAC доступны",
+                    "Desktop capture filter and AAC available",
+                ));
+            }
+            if let Some(code) = report.loopback_error {
+                ui.colored_label(
+                    C::LIGHT_YELLOW,
+                    tr_format!(
+                        "Звук приложений недоступен · 0x{code:08X}",
+                        "Per-app audio unavailable · 0x{code:08X}"
+                    ),
+                );
+            } else {
+                ui.label(tr(
+                    "Раздельный захват звука доступен",
+                    "Per-app audio available",
+                ));
+            }
         }
     }
     fn reset_draft(&mut self) {
@@ -388,7 +457,7 @@ impl Preferences {
                         }
                     });
                 if ui.button(tr("Обновить", "Refresh")).clicked() {
-                    self.refresh_mics();
+                    self.refresh_mics(ui.ctx());
                 }
             });
             ui.weak(tr(
@@ -399,6 +468,14 @@ impl Preferences {
         let sound = &mut self.draft.sound;
         card(ui, |ui| {
             label(ui, tr("Звук приложений", "Application audio"));
+            if sound.mode != Mode::Simple
+                && self
+                    .report
+                    .as_ref()
+                    .is_some_and(|r| r.loopback_error.is_some())
+            {
+                ui.colored_label(C::LIGHT_YELLOW,tr("Windows не открыла отдельный поток. Можно выбрать «Система», если нужен весь звук, включая исключённые приложения.","Windows could not open per-app audio. System mode includes all apps, even excluded ones."));
+            }
             ui.horizontal(|ui| {
                 for (m, name) in [
                     (Mode::Auto, tr("Авто", "Auto")),
@@ -590,6 +667,7 @@ impl Preferences {
                 "Until restart. The overlay and settings may appear in recordings and streams.",
             ));
         });
+        card(ui, |ui| self.diagnostics(ui));
         card(ui, |ui| {
             if self.confirm {
                 ui.label(tr("Сбросить также исключения звука и клавиши? Автозапуск, режим демки и пауза сохранятся.","Also reset audio exclusions and shortcuts? Startup, sharing and pause will be preserved."));
@@ -612,6 +690,32 @@ impl Preferences {
 }
 impl eframe::App for Preferences {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.report = Some(report);
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.fail(tr("Проверка прервана", "Check interrupted").into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.inputs {
+            match rx.try_recv() {
+                Ok(Some(devices)) => {
+                    self.mics = devices;
+                    self.inputs = None;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.inputs = None;
+                    self.fail(tr("Нет списка микрофонов", "Could not list microphones").into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
                 Reply::Focus => {
@@ -705,8 +809,11 @@ impl Preferences {
                     {
                         self.page = n;
                         self.confirm = false;
+                        if (n == 1 || n == 4) && self.report.is_none() {
+                            self.diagnose(ui.ctx());
+                        }
                         if n == 1 {
-                            self.refresh_mics();
+                            self.refresh_mics(ui.ctx());
                         }
                     }
                 }
@@ -828,10 +935,14 @@ mod tests {
             message: String::new(),
             error: false,
             mics: vec![],
+            report: None,
+            pending: None,
+            inputs: None,
             layout: crate::display::detect(),
             refresh_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
         };
         app.layout.modes = [None, None];
+        app.report = Some(Report::default());
         let frame = |app: &mut Preferences, events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
