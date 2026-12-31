@@ -250,10 +250,7 @@ fn encode(
         args.extend(["-f", right.codec().format(), "-i", &pipe.path].map(String::from));
         video = Some((pipe, right));
         let fps = edit.fps;
-        let filter = format!(
-            "[0:v]setpts=PTS-STARTPTS,fps={fps},scale=1920:1080,setsar=1[l];[{}:v]setpts=PTS-STARTPTS,fps={fps},scale=1920:1080,setsar=1[r];[l][r]hstack=inputs=2:shortest=1[wide]",
-            count + 1
-        );
+        let filter = capture::panorama(1920, 1080, fps, count + 1);
         args.extend([
             "-filter_complex".into(),
             filter,

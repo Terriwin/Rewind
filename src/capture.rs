@@ -283,6 +283,18 @@ pub fn export(clip: Clip, path: &str) -> Result<(), String> {
     args.extend(["-n", path]);
     convert(clip, &args).map(|_| ())
 }
+// Desktop pixels are square. Use the same fit for thumbnails, playback and export.
+pub fn fit(width: u32, height: u32) -> String {
+    format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+    )
+}
+pub fn panorama(width: u32, height: u32, fps: u32, right: usize) -> String {
+    let tile = fit(width, height);
+    format!(
+        "[0:v]setpts=PTS-STARTPTS,fps={fps},{tile}[l];[{right}:v]setpts=PTS-STARTPTS,fps={fps},{tile}[r];[l][r]hstack=inputs=2:shortest=1[wide]"
+    )
+}
 pub fn preview(clip: Clip) -> Result<Vec<u8>, String> {
     convert(
         clip,
@@ -290,7 +302,7 @@ pub fn preview(clip: Clip) -> Result<Vec<u8>, String> {
             "-frames:v",
             "1",
             "-vf",
-            "scale=480:270",
+            &fit(480, 270),
             "-pix_fmt",
             "rgb24",
             "-f",
@@ -531,4 +543,46 @@ fn ivf_rejects_broken_groups() {
     bytes[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(drain_ivf(&mut bytes.as_slice(), &ring, 2).is_err());
     assert_eq!(ring.lock().unwrap().stats().0, 2);
+}
+
+#[test]
+fn mixed_aspect_and_fps() {
+    let result = ff()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=180x320:r=30:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=420x180:r=60:d=1",
+            "-filter_complex",
+            &panorama(320, 180, 60, 1),
+            "-map",
+            "[wide]",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout.len(), 640 * 180 * 3 * 60);
+    for frame in result.stdout.chunks_exact(640 * 180 * 3) {
+        let pixel = |x: usize, y: usize| {
+            let p = (y * 640 + x) * 3;
+            &frame[p..p + 3]
+        };
+        assert_eq!(pixel(80, 90), [0; 3]);
+        assert!(pixel(160, 90)[0] > 240);
+        assert_eq!(pixel(480, 4), [0; 3]);
+        assert!(pixel(480, 90)[2] > 240);
+    }
 }

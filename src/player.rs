@@ -104,10 +104,25 @@ fn run(
     let mut pipe = None;
     if let Some(right) = req.right {
         let p = mux::Pipe::open().map_err(|e| e.to_string())?;
-        cmd.args(["-threads","2","-probesize","65536","-analyzeduration","1","-f",right.codec().format(),"-i",&p.path,"-filter_complex","[0:v]setpts=PTS-STARTPTS,fps=30,scale=320:180[l];[1:v]setpts=PTS-STARTPTS,fps=30,scale=320:180[r];[l][r]hstack=shortest=1"]);
+        cmd.args([
+            "-threads",
+            "2",
+            "-probesize",
+            "65536",
+            "-analyzeduration",
+            "1",
+            "-f",
+            right.codec().format(),
+            "-i",
+            &p.path,
+            "-filter_complex",
+            &capture::panorama(320, 180, 30, 1),
+            "-map",
+            "[wide]",
+        ]);
         pipe = Some((p, right));
     } else {
-        cmd.args(["-vf", "fps=30,scale=640:360:flags=fast_bilinear"]);
+        cmd.args(["-vf", &format!("fps=30,{}", capture::fit(640, 360))]);
     }
     let frames = if req.play { req.ticks * 3 } else { 1 };
     let mut child = Decoder(
