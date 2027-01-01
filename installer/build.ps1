@@ -95,6 +95,7 @@ Invoke-MsiMethod $summary Persist
 # Keep the upgrade code and component IDs across releases. Allocate a product ID per version.
 $upgrade='{0CC8DE02-761A-4164-9281-56A6F10B5E4D}'
 $product = switch ($version) {
+    '0.12.1' {'{1CAE064F-DB98-4ED0-9DC2-718618EEB7BD}'}
     '0.12.0' {'{0384B099-264D-41B5-B4F9-C1871179C263}'}
     '0.11.1' {'{D0FDE8EB-A4C5-40A4-A1D3-7BEAE104CBA5}'}
     '0.11.0' {'{448E5585-82BE-488D-9855-8B728190EFA8}'}
@@ -167,24 +168,20 @@ Add-MsiTable TextStyle 'TextStyle:s72 FaceName:s32 Size:i2 Color:I4 StyleBits:I2
     'Normal~Segoe UI~9~3289650~0','Title~Segoe UI~16~1513239~1','Lead~Segoe UI~10~2368548~1'
 )
 Add-MsiTable Dialog 'Dialog:s72 HCentering:i2 VCentering:i2 Width:i2 Height:i2 Attributes:i4 Title:L128 Control_First:s50 Control_Default:S50 Control_Cancel:S50' Dialog @(
-    'Welcome~50~50~370~279~3~Rewind [ProductVersion]~Install~Install~Cancel',
+    'Welcome~50~50~370~152~3~Rewind [ProductVersion]~Install~Install~Cancel',
     'Browse~50~50~370~239~3~Папка для Rewind~Drives~OK~Back',
     'Progress~50~50~370~93~1~Rewind [ProductVersion]~Heading~~',
-    'Done~50~50~370~145~3~Rewind [ProductVersion]~Close~Close~Close',
-    'Failed~50~50~370~145~3~Rewind [ProductVersion]~Close~Close~Close'
+    'Done~50~50~370~120~3~Rewind [ProductVersion]~Close~Close~Close',
+    'Failed~50~50~370~120~3~Rewind [ProductVersion]~Close~Close~Close'
 )
 $controls = @(
-    'Welcome~Heading~Text~18~12~330~28~3~~{\Title}Rewind [ProductVersion]~~',
-    'Welcome~Lead~Text~19~46~332~20~3~~{\Lead}Сохраняйте лучшие моменты игры уже после того, как они случились~~',
-    'Welcome~Body~Text~19~70~328~39~3~~Rewind установится для текущего пользователя. Ярлык появится в меню «Пуск». В комплекте есть FFmpeg.~~',
-    'Welcome~Info~Text~19~112~330~50~3~~При запуске Rewind начинает записывать экраны, звук приложений и микрофон в оперативную память. На диск попадает только то, что вы сохраните. При первом запуске включается автозапуск, его можно отключить в настройках.~~',
-    'Welcome~Label~Text~19~161~330~14~3~~Выберите отдельную папку Rewind с правом записи~~',
-    'Welcome~Folder~PathEdit~19~178~250~18~3~APPDIR~~Choose~',
-    'Welcome~Choose~PushButton~275~177~76~20~3~~Обзор…~Path~',
-    'Welcome~Path~CheckBox~19~204~330~20~3~ADD_TO_PATH~Добавить Rewind и FFmpeg в PATH пользователя~Install~',
-    'Welcome~Rule~Line~0~238~370~1~1~~~~',
-    'Welcome~Install~PushButton~180~247~92~21~3~~Установить~Cancel~',
-    'Welcome~Cancel~PushButton~278~247~74~21~3~~Отмена~Folder~',
+    'Welcome~Heading~Text~18~14~330~26~3~~{\Title}Установка Rewind~~',
+    'Welcome~Label~Text~19~50~330~12~3~~Папка~~',
+    'Welcome~Folder~PathEdit~19~64~250~18~3~APPDIR~~Choose~',
+    'Welcome~Choose~PushButton~275~63~76~20~3~~Обзор…~Install~',
+    'Welcome~Rule~Line~0~108~370~1~1~~~~',
+    'Welcome~Install~PushButton~180~119~92~21~3~~Установить~Cancel~',
+    'Welcome~Cancel~PushButton~278~119~74~21~3~~Отмена~Folder~',
     'Browse~Drives~DirectoryCombo~15~12~236~80~393219~APPDIR~~Up~',
     'Browse~Up~PushButton~255~11~46~20~3~~Вверх~Create~',
     'Browse~Create~PushButton~304~11~54~20~3~~Создать~Folders~',
@@ -194,12 +191,12 @@ $controls = @(
     'Browse~Back~PushButton~277~203~80~21~3~~Отмена~Drives~',
     'Progress~Heading~Text~18~13~335~23~3~~{\Lead}Настройка Rewind~~',
     'Progress~Bar~ProgressBar~19~43~332~12~1~~~~',
-    'Done~Heading~Text~18~13~330~26~3~~{\Title}Rewind установлен~~',
-    'Done~Body~Text~19~50~333~42~3~~Откройте Rewind из меню «Пуск». Панель вызывается сочетанием Alt + \, там же настройки. Выход в меню значка в трее.~~',
-    'Done~Close~PushButton~277~109~75~22~3~~Готово~Close~',
-    'Failed~Heading~Text~18~13~330~26~3~~{\Lead}Установка не завершена~~',
-    'Failed~Body~Text~19~50~333~42~3~~Закройте Rewind, проверьте свободное место и повторите установку.~~',
-    'Failed~Close~PushButton~277~109~75~22~3~~Закрыть~Close~'
+    'Done~Heading~Text~18~14~330~26~3~~{\Title}Готово~~',
+    'Done~Body~Text~19~46~333~16~3~~Панель открывается по Alt + \.~~',
+    'Done~Close~PushButton~277~86~75~22~3~~Закрыть~Close~',
+    'Failed~Heading~Text~18~14~330~26~3~~{\Title}Не удалось установить~~',
+    'Failed~Body~Text~19~46~333~16~3~~Закройте Rewind и попробуйте ещё раз.~~',
+    'Failed~Close~PushButton~277~86~75~22~3~~Закрыть~Close~'
 )
 Add-MsiTable Control 'Dialog_:s72 Control:s50 Type:s20 X:i2 Y:i2 Width:i2 Height:i2 Attributes:I4 Property:S50 Text:L0 Control_Next:S50 Help:L50' 'Dialog_ Control' $controls
 Add-MsiTable ControlEvent 'Dialog_:s72 Control_:s50 Event:s50 Argument:s255 Condition:S255 Ordering:I2' 'Dialog_ Control_ Event Argument Condition' @(

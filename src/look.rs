@@ -13,7 +13,6 @@ pub const INK: C = C::from_rgb(242, 242, 242);
 pub const BLUE: [u8; 3] = [98, 176, 234];
 pub const VIOLET: [u8; 3] = [176, 140, 255];
 pub const WARN: C = C::from_rgb(255, 184, 77);
-pub const REC: C = C::from_rgb(255, 92, 92);
 pub const ROW: f32 = 60.;
 /// A row without a hint under its title.
 pub const LINE: f32 = 50.;

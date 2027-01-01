@@ -215,6 +215,7 @@ enum Event {
     Hot(u32),
     Toggle,
     Pause,
+    Record,
     Quick,
     Exit,
     Done(notify::Toast),
@@ -452,6 +453,10 @@ impl App {
         for (id, label) in [
             ("show", "Rewind    Alt + \\"),
             (
+                "record",
+                crate::language::tr("Начать / остановить запись", "Start / stop recording"),
+            ),
+            (
                 "pause",
                 crate::language::tr("Включить / выключить откаты", "Turn replays on / off"),
             ),
@@ -481,6 +486,7 @@ impl App {
                 &c,
                 &t,
                 match e.id.0.as_str() {
+                    "record" => Event::Record,
                     "pause" => Event::Pause,
                     "quick" => Event::Quick,
                     "settings" => Event::OpenPreferences,
@@ -670,6 +676,7 @@ impl App {
         self.live_layout = display::layout(self.live_layout.modes);
         self.items[0].set_text(format!("Rewind    {}", self.cfg.options.menu_key));
         for (item, label) in self.items.iter().skip(1).zip([
+            crate::language::tr("Начать / остановить запись", "Start / stop recording"),
             crate::language::tr("Включить / выключить откаты", "Turn replays on / off"),
             crate::language::tr("Сохранить откат", "Save replay"),
             crate::language::tr("Настройки", "Settings"),
@@ -1676,6 +1683,7 @@ impl eframe::App for App {
                 }
                 Event::Toggle => self.toggle(ctx),
                 Event::Pause => self.pause(),
+                Event::Record => self.toggle_record(ctx),
                 Event::Quick => self.perform(ctx, apply::Action::Save),
                 Event::Exit => self.quit(ctx),
                 Event::OpenPreferences => self.perform(ctx, apply::Action::Settings),

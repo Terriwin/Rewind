@@ -26,9 +26,10 @@ pub enum Widget {
     Pause,
     Load,
     Clips,
+    Record,
 }
 impl Widget {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Screen,
         Self::Trim,
         Self::Audio,
@@ -36,6 +37,7 @@ impl Widget {
         Self::Pause,
         Self::Load,
         Self::Clips,
+        Self::Record,
     ];
     fn icon(self) -> Icon {
         match self {
@@ -46,6 +48,7 @@ impl Widget {
             Self::Pause => Icon::Rewind,
             Self::Load => Icon::Load,
             Self::Clips => Icon::Clips,
+            Self::Record => Icon::Record,
         }
     }
     fn title(self) -> &'static str {
@@ -57,6 +60,7 @@ impl Widget {
             Self::Pause => tr("Откаты", "Replays"),
             Self::Load => tr("Нагрузка", "Usage"),
             Self::Clips => tr("Клипы", "Clips"),
+            Self::Record => tr("Запись", "Recording"),
         }
     }
     fn about(self) -> &'static str {
@@ -71,6 +75,7 @@ impl Widget {
             Self::Pause => tr("Включить или выключить", "Turn on or off"),
             Self::Load => tr("CPU, GPU и память", "CPU, GPU and memory"),
             Self::Clips => tr("Последние сохранённые", "Recently saved"),
+            Self::Record => tr("Без ограничения длины", "Without a length limit"),
         }
     }
 }
@@ -394,7 +399,7 @@ impl App {
             if !self.capturing() {
                 look::dim()
             } else {
-                look::REC
+                look::accent()
             },
         );
         look::text(
@@ -411,7 +416,7 @@ impl App {
             },
             look::font(13.),
             if self.record.is_some() {
-                look::REC
+                look::accent()
             } else {
                 look::dim()
             },
@@ -572,7 +577,11 @@ impl App {
             }
         });
         look::hline(ui, ui.min_rect().bottom() - 1.);
-        self.record_row(ui);
+        // A running recording can always be stopped here, even without its widget.
+        if self.record.is_some() && !self.cfg.panel.has(Widget::Record) {
+            self.record_row(ui);
+            look::hline(ui, ui.min_rect().bottom() - 1.);
+        }
     }
     fn record_row(&mut self, ui: &mut Ui) {
         let key = self
@@ -607,11 +616,15 @@ impl App {
             ),
             None => (Icon::Record, tr("Начать запись", "Start recording"), key),
         };
-        if look::row(ui, icon, look::REC, title, &sub, End::None).clicked() {
+        let tint = if self.record.is_some() {
+            look::accent()
+        } else {
+            look::INK
+        };
+        if look::row(ui, icon, tint, title, &sub, End::None).clicked() {
             let ctx = ui.ctx().clone();
             self.toggle_record(&ctx);
         }
-        look::hline(ui, ui.min_rect().bottom() - 1.);
     }
     fn history_seconds(&self) -> usize {
         (0..2)
@@ -923,6 +936,7 @@ impl App {
             }
             Widget::Load => self.load(ui, foot),
             Widget::Clips => self.recent(ui),
+            Widget::Record => self.record_row(ui),
         }
     }
     fn screens(&mut self, ui: &mut Ui) {
