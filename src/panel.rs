@@ -80,6 +80,8 @@ impl Widget {
 pub struct Design {
     pub right: bool,
     pub clear: u8,
+    /// Colour of selected and active things.
+    pub accent: [u8; 3],
     pub list: Vec<Widget>,
     pub foot: Vec<Widget>,
 }
@@ -88,6 +90,7 @@ impl Default for Design {
         Self {
             right: false,
             clear: 0,
+            accent: look::BLUE,
             list: vec![Widget::Screen, Widget::Trim, Widget::Audio, Widget::Mic],
             foot: vec![Widget::Load],
         }
@@ -212,11 +215,12 @@ impl App {
     pub fn screen(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
-        let clear = match &self.prefs {
-            Some(p) => p.draft.panel.clear,
-            None => self.cfg.panel.clear,
+        let (clear, accent) = match &self.prefs {
+            Some(p) => (p.draft.panel.clear, p.draft.panel.accent),
+            None => (self.cfg.panel.clear, self.cfg.panel.accent),
         };
         look::set_clear(clear);
+        look::set_accent(&ctx, accent);
         // The lowest layer: a click on the game closes the overlay.
         let away = ui.interact(full, ui.scope_id().with("away"), Sense::click());
         if away.clicked() && self.view.closing.is_none() {
@@ -511,7 +515,7 @@ impl App {
         if look::row(
             ui,
             if done { Icon::Done } else { Icon::Save },
-            look::ACCENT,
+            look::accent(),
             &title,
             &key,
             End::None,
@@ -744,7 +748,7 @@ impl App {
             p.rect_filled(
                 Rect::from_center_size(pos2(main.center().x, y), vec2(main.width(), 3.)),
                 0,
-                look::ACCENT,
+                look::accent(),
             );
         }
         let rect = Rect::from_min_size(at - vec2(28., ROW / 2.), vec2(main.width() - 40., ROW));
@@ -891,7 +895,7 @@ impl App {
                     ui.painter().rect_stroke(
                         shot,
                         0,
-                        Stroke::new(2., if on { look::ACCENT } else { look::INK }),
+                        Stroke::new(2., if on { look::accent() } else { look::INK }),
                         StrokeKind::Inside,
                     );
                 }

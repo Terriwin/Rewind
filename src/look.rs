@@ -3,15 +3,14 @@ use eframe::egui::{
     self, Align2, Color32 as C, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Response,
     Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 pub const SOLID: C = C::from_rgb(22, 22, 22);
 pub const RAISE: C = C::from_rgb(28, 28, 28);
 pub const FIELD: C = C::from_rgb(40, 40, 40);
 pub const TRACK: C = C::from_rgb(74, 74, 74);
 pub const INK: C = C::from_rgb(242, 242, 242);
-pub const ACCENT: C = C::from_rgb(98, 176, 234);
-pub const ON_ACCENT: C = C::from_rgb(7, 19, 28);
+pub const BLUE: [u8; 3] = [98, 176, 234];
 pub const WARN: C = C::from_rgb(255, 184, 77);
 pub const REC: C = C::from_rgb(255, 92, 92);
 pub const ROW: f32 = 60.;
@@ -22,6 +21,56 @@ pub const PAD: f32 = 18.;
 
 // Percent of transparency for whatever is being painted now. Opaque surfaces set it to zero.
 static CLEAR: AtomicU8 = AtomicU8::new(0);
+// The player's colour as 0xRRGGBB, already readable on the dark panel.
+static TINT: AtomicU32 = AtomicU32::new(0x62b0ea);
+fn luminance(c: [u8; 3]) -> f32 {
+    let [r, g, b] = c.map(|v| {
+        let v = f32::from(v) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+/// Lighten a colour that would disappear on the panel, keeping its hue.
+pub fn readable(mut c: [u8; 3]) -> [u8; 3] {
+    let back = luminance([22; 3]);
+    while contrast(luminance(c), back) < 4.5 {
+        c = c.map(|v| v + ((255 - v) / 12).max(1).min(255 - v));
+    }
+    c
+}
+pub fn set_accent(ctx: &egui::Context, rgb: [u8; 3]) {
+    let [r, g, b] = readable(rgb);
+    let packed = u32::from_be_bytes([0, r, g, b]);
+    if TINT.swap(packed, Ordering::Relaxed) != packed {
+        ctx.all_styles_mut(tint);
+    }
+}
+fn tint(s: &mut egui::Style) {
+    let dark = accent().to_array().map(|v| v / 2);
+    s.visuals.selection.bg_fill = C::from_rgb(dark[0], dark[1], dark[2]);
+    s.visuals.widgets.active.bg_stroke = Stroke::new(1., accent());
+}
+pub fn accent() -> C {
+    let [_, r, g, b] = TINT.load(Ordering::Relaxed).to_be_bytes();
+    C::from_rgb(r, g, b)
+}
+/// Text and marks on top of the accent colour.
+pub fn on_accent() -> C {
+    let [r, g, b, _] = accent().to_array();
+    let back = luminance([r, g, b]);
+    if contrast(back, luminance([7, 19, 28])) >= contrast(back, 1.) {
+        C::from_rgb(7, 19, 28)
+    } else {
+        C::WHITE
+    }
+}
 pub fn set_clear(percent: u8) {
     CLEAR.store(percent.min(100), Ordering::Relaxed)
 }
@@ -92,7 +141,6 @@ pub fn install(ctx: &egui::Context) {
         v.window_shadow = egui::Shadow::NONE;
         v.popup_shadow = egui::Shadow::NONE;
         v.extreme_bg_color = FIELD;
-        v.selection.bg_fill = C::from_rgb(40, 84, 118);
         v.selection.stroke = Stroke::new(1., INK);
         v.override_text_color = Some(INK);
         for w in [
@@ -111,7 +159,7 @@ pub fn install(ctx: &egui::Context) {
         }
         v.widgets.hovered.weak_bg_fill = TRACK;
         v.widgets.active.weak_bg_fill = TRACK;
-        v.widgets.active.bg_stroke = Stroke::new(1., ACCENT);
+        tint(s);
     });
 }
 
@@ -363,7 +411,7 @@ pub fn feedback(ui: &Ui, rect: Rect, r: &Response) {
     }
     if r.has_focus() {
         ui.painter()
-            .rect_stroke(rect, 0, Stroke::new(2., ACCENT), StrokeKind::Inside);
+            .rect_stroke(rect, 0, Stroke::new(2., accent()), StrokeKind::Inside);
     }
 }
 pub enum End {
@@ -446,8 +494,8 @@ fn paint_switch(p: &Painter, rect: Rect, on: bool) {
         vec2(12., 12.),
     );
     if on {
-        p.rect_filled(rect, 0, ACCENT);
-        p.rect_filled(knob, 0, ON_ACCENT);
+        p.rect_filled(rect, 0, accent());
+        p.rect_filled(knob, 0, on_accent());
     } else {
         p.rect_filled(rect, 0, C::from_black_alpha(90));
         p.rect_stroke(
@@ -468,7 +516,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     );
     if r.has_focus() {
         ui.painter()
-            .rect_stroke(rect, 0, Stroke::new(2., ACCENT), StrokeKind::Inside);
+            .rect_stroke(rect, 0, Stroke::new(2., accent()), StrokeKind::Inside);
     }
     if r.clicked() {
         *on = !*on;
@@ -484,7 +532,7 @@ pub fn icon_button(ui: &mut Ui, glyph: Icon, on: bool, hint: &str) -> Response {
         rect.center(),
         20.,
         glyph,
-        if on { ACCENT } else { INK },
+        if on { accent() } else { INK },
     );
     if hint.is_empty() {
         r
@@ -516,7 +564,7 @@ pub fn tab(ui: &mut Ui, width: f32, label: &str, on: bool) -> Response {
         ui.painter().rect_filled(
             Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.), rect.max),
             0,
-            ACCENT,
+            accent(),
         );
     }
     r
@@ -585,14 +633,14 @@ pub fn slider(
     p.rect_filled(rail, 0, TRACK);
     let mut on = rail;
     on.set_width(rail.width() * part);
-    p.rect_filled(on, 0, ACCENT);
+    p.rect_filled(on, 0, accent());
     p.rect_filled(
         Rect::from_center_size(
             pos2(rail.left() + rail.width() * part, rail.center().y),
             vec2(12., 22.),
         ),
         0,
-        if r.has_focus() { ACCENT } else { INK },
+        if r.has_focus() { accent() } else { INK },
     );
     r
 }
@@ -600,7 +648,7 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(
         label.into(),
         if primary { semibold(15.) } else { font(15.) },
-        if primary { ON_ACCENT } else { INK },
+        if primary { on_accent() } else { INK },
     );
     let size = vec2(
         galley.size().x + if primary { 48. } else { 28. },
@@ -609,8 +657,8 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     let fill = match (primary, r.hovered()) {
-        (true, false) => ACCENT,
-        (true, true) => C::from_rgb(139, 198, 241),
+        (true, false) => accent(),
+        (true, true) => accent().lerp_to_gamma(C::WHITE, 0.25),
         (false, false) => FIELD,
         (false, true) => TRACK,
     };
@@ -641,4 +689,20 @@ pub fn meter(p: &Painter, rect: Rect, level: f32) {
     let mut on = rect;
     on.set_width(rect.width() * level.clamp(0., 1.));
     p.rect_filled(on, 0, INK);
+}
+#[test]
+fn any_colour_stays_readable() {
+    assert_eq!(readable(BLUE), BLUE);
+    let back = luminance([22; 3]);
+    for c in [
+        [0, 0, 0],
+        [0, 0, 255],
+        [120, 0, 0],
+        [22, 22, 22],
+        [255, 255, 255],
+    ] {
+        assert!(contrast(luminance(readable(c)), back) >= 4.5, "{c:?}");
+    }
+    let [r, _, b] = readable([0, 0, 255]);
+    assert!(b > r, "hue kept");
 }

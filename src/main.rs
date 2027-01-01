@@ -671,6 +671,7 @@ impl App {
             detail,
             tone,
             clear: self.cfg.panel.clear,
+            accent: self.cfg.panel.accent,
             shared: self.overlay_capture == OverlayCapture::Shared,
         }
     }

@@ -1,7 +1,8 @@
-# Verify MSI content without registering software in the user profile.
+﻿# Verify MSI content without registering software in the user profile.
 [CmdletBinding()]
 param([string]$Package,[switch]$Preview)
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Package) {
     $version = [regex]::Match((Get-Content (Join-Path $root 'Cargo.toml') -Raw),'(?m)^version\s*=\s*"([0-9.]+)"').Groups[1].Value
@@ -66,7 +67,7 @@ foreach ($folder in @($dir,(Join-Path $portable 'Rewind'))) {
         $info.Environment['LOCALAPPDATA'] = $out
         $proc = [Diagnostics.Process]::Start($info)
         $output = $proc.StandardOutput.ReadToEndAsync()
-        if (!$proc.WaitForExit(45000)) { $proc.Kill($true); throw "$mode timed out" }
+        if (!$proc.WaitForExit(45000)) { $proc.Kill(); throw "$mode timed out" }
         Write-Host $output.Result
         if ($proc.ExitCode -ne 0) {throw "$mode failed ($($proc.ExitCode))"}
         Write-Host "$mode OK"

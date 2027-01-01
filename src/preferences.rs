@@ -602,7 +602,7 @@ impl Prefs {
             ui.painter().rect_stroke(
                 field.rect,
                 0,
-                egui::Stroke::new(2., look::ACCENT),
+                egui::Stroke::new(2., look::accent()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -704,7 +704,7 @@ impl Prefs {
                         ui.painter().rect_stroke(
                             rect,
                             0,
-                            egui::Stroke::new(2., look::ACCENT),
+                            egui::Stroke::new(2., look::accent()),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -714,7 +714,7 @@ impl Prefs {
                         Align2::CENTER_CENTER,
                         &label,
                         look::font(15.),
-                        if waiting { look::ACCENT } else { look::INK },
+                        if waiting { look::accent() } else { look::INK },
                         178.,
                     );
                     if r.clicked() {
@@ -756,6 +756,9 @@ impl Prefs {
                 }
             },
         );
+        op(ui, tr("Цвет", "Color"), "", |ui| {
+            colors(ui, &mut d.accent)
+        });
         op(
             ui,
             tr("Сторона экрана", "Screen side"),
@@ -791,6 +794,48 @@ impl Prefs {
             },
         );
         edit
+    }
+}
+/// Ready colours and a free choice, laid out right to left.
+fn colors(ui: &mut Ui, value: &mut [u8; 3]) {
+    const READY: [[u8; 3]; 8] = [
+        look::BLUE,
+        [72, 207, 173],
+        [126, 211, 90],
+        [255, 200, 70],
+        [255, 145, 77],
+        [255, 107, 107],
+        [255, 130, 190],
+        [176, 140, 255],
+    ];
+    let mut own = *value;
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size = vec2(44., 28.);
+        if ui
+            .color_edit_button_srgb(&mut own)
+            .on_hover_text(tr("Свой цвет", "Custom color"))
+            .changed()
+        {
+            *value = own;
+        }
+    });
+    ui.add_space(14.);
+    for c in READY.into_iter().rev() {
+        let (rect, r) = ui.allocate_exact_size(vec2(36., 44.), Sense::click());
+        let chip = Rect::from_center_size(rect.center(), vec2(24., 24.));
+        ui.painter()
+            .rect_filled(chip, 0, C::from_rgb(c[0], c[1], c[2]));
+        if *value == c || r.hovered() || r.has_focus() {
+            ui.painter().rect_stroke(
+                chip.expand(4.),
+                0,
+                egui::Stroke::new(2., if *value == c { look::INK } else { look::dim() }),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if r.clicked() {
+            *value = c;
+        }
     }
 }
 /// A small copy of the panel over the current picture of the screen.
@@ -852,7 +897,7 @@ fn preview(ui: &Ui, rect: Rect, d: &Design, shot: Option<&egui::TextureHandle>) 
                 vec2(250., 56.),
             ),
             icon,
-            if i == 0 { look::ACCENT } else { look::INK },
+            if i == 0 { look::accent() } else { look::INK },
             title,
             sub,
             PAD,
@@ -908,7 +953,7 @@ impl App {
                 pos2(r.left() + 28., r.center().y),
                 20.,
                 icon,
-                if on { look::ACCENT } else { look::dim() },
+                if on { look::accent() } else { look::dim() },
             );
             look::text(
                 side.painter(),

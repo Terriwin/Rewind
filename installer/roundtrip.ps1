@@ -1,12 +1,12 @@
-# Explicit opt-in local installation test. Only run with no existing Rewind installation.
+﻿# Explicit opt-in local installation test. Only run with no existing Rewind installation.
 [CmdletBinding()]
 param([switch]$TestPath)
 $ErrorActionPreference='Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$code = '{47C43300-F2DC-4FB8-AEFA-23B3159BE0A2}'
-$msi = Join-Path $root 'dist\Rewind-0.10.2-x64.msi'
+$code = '{448E5585-82BE-488D-9855-8B728190EFA8}'
+$msi = Join-Path $root 'dist\Rewind-0.11.0-x64.msi'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$registry = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products\00334C74CD2F8BF4EAAF323B51B90E2A\InstallProperties"
+$registry = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products\5855E844EB28D8848955B8271809FE8A\InstallProperties"
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Rewind.lnk'
 $installer=New-Object -ComObject WindowsInstaller.Installer
 if (@($installer.RelatedProducts('{0CC8DE02-761A-4164-9281-56A6F10B5E4D}')).Count -or

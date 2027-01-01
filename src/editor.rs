@@ -466,21 +466,21 @@ impl App {
         }
         let (a, b) = (x(self.start), x(self.end));
         let picked = egui::Rect::from_min_max(pos2(a, rail.top()), pos2(b, rail.bottom()));
-        p.rect_filled(picked, 0, look::ACCENT.gamma_multiply(0.2));
+        p.rect_filled(picked, 0, look::accent().gamma_multiply(0.2));
         for y in [rail.top(), rail.bottom() - 2.] {
             p.rect_filled(
                 egui::Rect::from_min_size(pos2(a, y), vec2(b - a, 2.)),
                 0,
-                look::ACCENT,
+                look::accent(),
             );
         }
         for left in [a - HANDLE, b] {
             let h = egui::Rect::from_min_size(pos2(left, rail.top()), vec2(HANDLE, RAIL));
-            p.rect_filled(h, 0, look::ACCENT);
+            p.rect_filled(h, 0, look::accent());
             p.rect_filled(
                 egui::Rect::from_center_size(h.center(), vec2(2., 20.)),
                 0,
-                look::ON_ACCENT,
+                look::on_accent(),
             );
         }
         p.vline(

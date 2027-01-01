@@ -28,6 +28,8 @@ pub struct Toast {
     pub tone: Tone,
     /// Percent, the same setting as the panel.
     pub clear: u8,
+    /// Colour of the icon, unless it is a warning.
+    pub accent: [u8; 3],
     /// Visible to screen capture, following the overlay sharing switch.
     pub shared: bool,
 }
@@ -181,7 +183,8 @@ unsafe fn run(id: u32, t: Toast) -> Option<()> {
             color: if t.tone == Tone::Warn {
                 0x4db8ff
             } else {
-                0xeab062
+                let [r, g, b] = crate::look::readable(t.accent);
+                u32::from_be_bytes([0, b, g, r])
             },
             scale,
             width,
@@ -266,6 +269,7 @@ fn notice_window() {
         detail: "30 с, Veloren".into(),
         tone,
         clear: 0,
+        accent: crate::look::BLUE,
         shared: false,
     };
     show(toast("Клип сохранён", Tone::Done));

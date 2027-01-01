@@ -1,7 +1,13 @@
-# Windows x64, PowerShell 7. Uses only Windows SDK components built into Windows.
+﻿# Windows x64, Windows PowerShell 5.1 or newer. Uses only components built into Windows.
+# Saved with a byte order mark, so 5.1 reads the Russian texts correctly.
 [CmdletBinding()]
 param([string]$FFmpeg=(Get-Command ffmpeg.exe -ErrorAction Stop).Source,[switch]$ReuseCab)
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+function Publish-File([string]$From,[string]$To) {
+    if (Test-Path -LiteralPath $To) {Remove-Item -LiteralPath $To -Force}
+    [IO.File]::Move($From,$To)
+}
 $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $root 'target\msi'
 $release = Join-Path $root 'dist'
@@ -29,8 +35,8 @@ if (!$ReuseCab) {
         cargo build --profile portable --features portable --locked --offline
         if ($LASTEXITCODE) {throw 'Portable build failed'}
     } finally {Pop-Location}
-    if (!((& $FFmpeg -hide_banner -encoders 2>&1) -match 'h264_nvenc')) {throw 'FFmpeg needs h264_nvenc'}
-    if (!((& $FFmpeg -hide_banner -filters 2>&1) -match 'ddagrab')) {throw 'FFmpeg needs ddagrab'}
+    if (!((& $FFmpeg -hide_banner -encoders 2>$null) -match 'h264_nvenc')) {throw 'FFmpeg needs h264_nvenc'}
+    if (!((& $FFmpeg -hide_banner -filters 2>$null) -match 'ddagrab')) {throw 'FFmpeg needs ddagrab'}
     $ddf = @('.OPTION EXPLICIT','.Set CabinetNameTemplate=payload.cab','.Set DiskDirectoryTemplate=.','.Set MaxDiskSize=0','.Set MaxCabinetSize=0','.Set Cabinet=on','.Set Compress=on','.Set CompressionType=MSZIP')
     foreach($key in $files.Keys) {
         $path = $files[$key][1]
@@ -89,6 +95,7 @@ Invoke-MsiMethod $summary Persist
 # Keep the upgrade code and component IDs across releases. Allocate a product ID per version.
 $upgrade='{0CC8DE02-761A-4164-9281-56A6F10B5E4D}'
 $product = switch ($version) {
+    '0.11.0' {'{448E5585-82BE-488D-9855-8B728190EFA8}'}
     '0.10.2' {'{47C43300-F2DC-4FB8-AEFA-23B3159BE0A2}'}
     '0.6.0' {'{18533143-F45C-48F2-8432-2272CE67A906}'}
     default {throw 'Allocate a new MSI ProductCode for this version'}
@@ -160,9 +167,9 @@ Add-MsiTable Dialog 'Dialog:s72 HCentering:i2 VCentering:i2 Width:i2 Height:i2 A
 )
 $controls = @(
     'Welcome~Heading~Text~18~12~330~28~3~~{\Title}Rewind [ProductVersion]~~',
-    'Welcome~Lead~Text~19~46~332~20~3~~{\Lead}Сохраняйте последние пять минут игры~~',
+    'Welcome~Lead~Text~19~46~332~20~3~~{\Lead}Сохраняйте лучшие моменты игры уже после того, как они случились~~',
     'Welcome~Body~Text~19~70~328~39~3~~Rewind установится для текущего пользователя. Ярлык появится в меню «Пуск». В комплекте есть FFmpeg.~~',
-    'Welcome~Info~Text~19~112~330~50~3~~При первом запуске Rewind начнёт захват экранов, звука приложений и микрофона в оперативную память. Пауза очищает историю. Установка не включает автозапуск.~~',
+    'Welcome~Info~Text~19~112~330~50~3~~При запуске Rewind начинает записывать экраны, звук приложений и микрофон в оперативную память. На диск попадает только то, что вы сохраните. Автозапуск не включается.~~',
     'Welcome~Label~Text~19~161~330~14~3~~Выберите отдельную папку Rewind с правом записи~~',
     'Welcome~Folder~PathEdit~19~178~250~18~3~APPDIR~~Choose~',
     'Welcome~Choose~PushButton~275~177~76~20~3~~Обзор…~Path~',
@@ -180,7 +187,7 @@ $controls = @(
     'Progress~Heading~Text~18~13~335~23~3~~{\Lead}Настройка Rewind~~',
     'Progress~Bar~ProgressBar~19~43~332~12~1~~~~',
     'Done~Heading~Text~18~13~330~26~3~~{\Title}Rewind установлен~~',
-    'Done~Body~Text~19~50~333~42~3~~Откройте Rewind из меню «Пуск». Чтобы вызвать оверлей, нажмите Alt + \. Для выхода используйте меню в трее.~~',
+    'Done~Body~Text~19~50~333~42~3~~Откройте Rewind из меню «Пуск». Панель вызывается сочетанием Alt + \, там же настройки. Выход в меню значка в трее.~~',
     'Done~Close~PushButton~277~109~75~22~3~~Готово~Close~',
     'Failed~Heading~Text~18~13~330~26~3~~{\Lead}Установка не завершена~~',
     'Failed~Body~Text~19~50~333~42~3~~Закройте Rewind, проверьте свободное место и повторите установку.~~',
@@ -208,7 +215,7 @@ Invoke-MsiMethod $view Execute @($record)
 Invoke-MsiMethod $view Close
 Invoke-MsiMethod $db Commit
 foreach ($obj in @($record,$view,$summary,$db,$installer)){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj)}
-[IO.File]::Move($draft,$package,$true)
+Publish-File $draft $package
 Write-Host "Built $package"
 
 
@@ -222,5 +229,5 @@ foreach ($key in $files.Keys) {
     Copy-Item -LiteralPath $source -Destination (Join-Path $portable $files[$key][0])
 }
 [IO.Compression.ZipFile]::CreateFromDirectory($portable,"$portable.zip",[IO.Compression.CompressionLevel]::Optimal,$true)
-[IO.File]::Move("$portable.zip",$zip,$true)
+Publish-File "$portable.zip" $zip
 Write-Host "Built $zip"

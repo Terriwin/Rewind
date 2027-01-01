@@ -93,6 +93,9 @@ impl App {
     fn smoke_action(&mut self, ctx: &egui::Context, s: &mut Smoke) -> bool {
         match s.step {
             0 => {
+                if std::env::args().any(|a| a == "--tint") {
+                    self.cfg.panel.accent = [255, 145, 77];
+                }
                 let ready = self
                     .rec
                     .iter()
@@ -173,6 +176,9 @@ impl App {
                     p.page = page;
                     if page == 4 {
                         p.draft.panel.clear = 40;
+                        if std::env::args().any(|a| a == "--tint") {
+                            p.draft.panel.accent = [255, 145, 77];
+                        }
                     }
                 } else {
                     s.shoot(ctx, &format!("settings-{page}"));
