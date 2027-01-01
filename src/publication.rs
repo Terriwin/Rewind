@@ -68,6 +68,13 @@ fn check_movie(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Working folders are not something to look at in Explorer.
+pub fn hide(path: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    unsafe {
+        SetFileAttributesW(wide(path).as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+    }
+}
 /// Bytes the user can still write where clips go, even before the folder exists.
 pub fn free_space(folder: &Path) -> Option<u64> {
     let there = folder.ancestors().find(|p| p.is_dir())?;

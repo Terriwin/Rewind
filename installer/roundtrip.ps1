@@ -3,10 +3,10 @@
 param([switch]$TestPath)
 $ErrorActionPreference='Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$code = '{D0FDE8EB-A4C5-40A4-A1D3-7BEAE104CBA5}'
-$msi = Join-Path $root 'dist\Rewind-0.11.1-x64.msi'
+$code = '{0384B099-264D-41B5-B4F9-C1871179C263}'
+$msi = Join-Path $root 'dist\Rewind-0.12.0-x64.msi'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$registry = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products\BE8EDF0D5C4A4A041A3DB7AE1E40BC5A\InstallProperties"
+$registry = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products\990B4830D4625B144B9F1C7811972C36\InstallProperties"
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Rewind.lnk'
 $installer=New-Object -ComObject WindowsInstaller.Installer
 if (@($installer.RelatedProducts('{0CC8DE02-761A-4164-9281-56A6F10B5E4D}')).Count -or

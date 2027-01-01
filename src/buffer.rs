@@ -62,6 +62,8 @@ pub struct Ring {
     seconds: Option<usize>,
     pub fps: u32,
     run: u32,
+    /// Receives every finished second while a recording runs.
+    pub tap: Option<crate::record::Tap>,
 }
 #[derive(Default, Clone)]
 pub struct Clip(pub Vec<Segment>);
@@ -130,6 +132,9 @@ impl Ring {
             run: self.run,
             end: now,
         });
+        if let (Some(tap), Some(segment)) = (&self.tap, self.full.back()) {
+            tap.send(segment);
+        }
         while self.full.len() > self.seconds.unwrap_or(300)
             || self.bytes > (if self.limit == 0 { LIMIT } else { self.limit })
         {

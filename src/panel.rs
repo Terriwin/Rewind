@@ -220,6 +220,15 @@ pub fn duration(seconds: usize) -> String {
         tr_format!("{} мин {} с", "{} min {} s", seconds / 60, seconds % 60)
     }
 }
+/// Clock for anything that may last for hours.
+fn long(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
 impl App {
     pub fn screen(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -382,7 +391,7 @@ impl App {
         ui.painter().rect_filled(
             Rect::from_center_size(at + vec2(4., 0.), Vec2::splat(8.)),
             0,
-            if self.cfg.paused {
+            if !self.capturing() {
                 look::dim()
             } else {
                 look::REC
@@ -392,13 +401,20 @@ impl App {
             ui.painter(),
             at + vec2(16., 0.),
             Align2::LEFT_CENTER,
-            &if self.cfg.paused {
+            &if let Some(r) = &self.record {
+                let s = r.since.elapsed().as_secs();
+                tr_format!("Запись {}", "Recording {}", long(s))
+            } else if self.cfg.paused {
                 tr("Выключено", "Off").to_owned()
             } else {
                 format!("{:02}:{:02}", live / 60, live % 60)
             },
             look::font(13.),
-            look::dim(),
+            if self.record.is_some() {
+                look::REC
+            } else {
+                look::dim()
+            },
         );
         if look::icon_button(
             &mut right,
@@ -556,6 +572,46 @@ impl App {
             }
         });
         look::hline(ui, ui.min_rect().bottom() - 1.);
+        self.record_row(ui);
+    }
+    fn record_row(&mut self, ui: &mut Ui) {
+        let key = self
+            .cfg
+            .key(crate::apply::Action::Record)
+            .trim()
+            .replace('+', " + ");
+        let (icon, title, sub) = match &self.record {
+            Some(r) if r.stopping => (Icon::Stop, tr("Останавливаю…", "Stopping…"), String::new()),
+            Some(r) => {
+                let bytes = r.bytes.load(std::sync::atomic::Ordering::Relaxed) as f64;
+                let size = if bytes >= 1e9 {
+                    tr_format!("{:.1} ГБ", "{:.1} GB", bytes / f64::from(1 << 30))
+                } else {
+                    tr_format!("{:.0} МБ", "{:.0} MB", bytes / f64::from(1 << 20))
+                };
+                let time = long(r.since.elapsed().as_secs());
+                (
+                    Icon::Stop,
+                    tr("Остановить запись", "Stop recording"),
+                    format!("{time}, {size}"),
+                )
+            }
+            None if self.assembling > 0 => (
+                Icon::Record,
+                tr("Начать запись", "Start recording"),
+                tr(
+                    "Предыдущая собирается в файл",
+                    "Assembling the previous one",
+                )
+                .into(),
+            ),
+            None => (Icon::Record, tr("Начать запись", "Start recording"), key),
+        };
+        if look::row(ui, icon, look::REC, title, &sub, End::None).clicked() {
+            let ctx = ui.ctx().clone();
+            self.toggle_record(&ctx);
+        }
+        look::hline(ui, ui.min_rect().bottom() - 1.);
     }
     fn history_seconds(&self) -> usize {
         (0..2)
@@ -588,7 +644,7 @@ impl App {
                 ),
             ));
         }
-        if self.cfg.paused {
+        if !self.capturing() {
             return list;
         }
         for (i, w) in self.watches.iter().enumerate() {

@@ -111,6 +111,23 @@ impl App {
                     }
                     self.view.open = Some(Widget::Screen);
                     self.peek(ctx);
+                    if std::env::args().any(|a| a == "--recording") {
+                        let folder = std::env::temp_dir().join("rewind-self-test");
+                        let plan = crate::record::Plan {
+                            options: crate::options::Options {
+                                folder: folder.to_string_lossy().into(),
+                                ..Default::default()
+                            },
+                            stamp: crate::options::Stamp::now("Test".into()),
+                            mix: true,
+                            stems: true,
+                            screens: vec![],
+                        };
+                        let r = crate::record::Recording::start(plan, |_| {}, |_| {}).unwrap();
+                        r.bytes
+                            .store(1_930_000_000, std::sync::atomic::Ordering::Relaxed);
+                        self.record = Some(r);
+                    }
                 }
                 return ready;
             }
@@ -185,6 +202,9 @@ impl App {
                 }
             }
             20 => {
+                if let Some(mut r) = self.record.take() {
+                    r.stop();
+                }
                 self.close_settings();
                 self.pause();
                 assert!(self.cfg.paused && self.rec.iter().all(Option::is_none));

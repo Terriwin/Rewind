@@ -18,6 +18,8 @@ pub struct Options {
     pub last: usize,
     /// Begin recording at launch even if replays were off before.
     pub record_on_start: bool,
+    /// Begin recordings with the last seconds of the replay history.
+    pub record_before: bool,
     pub notify: bool,
     pub chime: bool,
     pub mic_key: String,
@@ -40,6 +42,7 @@ impl Default for Options {
             by_game: true,
             last: 30,
             record_on_start: false,
+            record_before: false,
             notify: true,
             chime: false,
             mic_key: String::new(),
@@ -53,6 +56,18 @@ impl Options {
             crate::output()
         } else {
             PathBuf::from(self.folder.trim())
+        }
+    }
+    /// The same naming for recordings, marked so they do not mix with clips.
+    pub fn for_recording(&self) -> Self {
+        let name = self.template.trim();
+        let name = name
+            .strip_suffix(".mp4")
+            .or_else(|| name.strip_suffix(".MP4"))
+            .unwrap_or(name);
+        Self {
+            template: format!("{name} REC"),
+            ..self.clone()
         }
     }
     /// Where a clip of this moment goes.
@@ -162,7 +177,7 @@ impl Options {
         .into())
     }
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     game: String,
     date: String,

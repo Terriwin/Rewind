@@ -18,9 +18,10 @@ pub enum Action {
     Screen,
     Folder,
     Settings,
+    Record,
 }
 impl Action {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Pause,
         Self::Save,
         Self::Mic,
@@ -32,6 +33,7 @@ impl Action {
         Self::Screen,
         Self::Folder,
         Self::Settings,
+        Self::Record,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -43,6 +45,7 @@ impl Action {
                 "Сохранить выбранную длительность",
                 "Save the selected length",
             ),
+            Self::Record => tr("Начать или остановить запись", "Start or stop recording"),
             Self::SaveShort => tr("Сохранить 15 секунд", "Save 15 seconds"),
             Self::SaveMinute => tr("Сохранить 1 минуту", "Save 1 minute"),
             Self::SaveAll => tr("Сохранить всю историю", "Save the whole history"),
@@ -152,6 +155,9 @@ impl App {
     pub fn apply(&mut self, mut next: Settings) -> Result<(), String> {
         next.paused = self.cfg.paused;
         next.validate()?;
+        if self.record.is_some() && next.changes_video(&self.cfg) {
+            return Err(tr("Сначала останови запись", "Stop the recording first").into());
+        }
         if next.options.folder != self.cfg.options.folder {
             std::fs::create_dir_all(next.options.folder()).map_err(|e| e.to_string())?;
         }

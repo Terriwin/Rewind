@@ -432,6 +432,18 @@ impl Prefs {
                 choose(ui, &mut cfg.memory_mib, &items);
             },
         );
+        op(
+            ui,
+            tr("Запись с запасом", "Record with a head start"),
+            &tr_format!(
+                "Добавит в начало последние {} из откатов",
+                "Begins with the last {} of the history",
+                duration(cfg.options.last)
+            ),
+            |ui| {
+                look::switch(ui, &mut cfg.options.record_before);
+            },
+        );
         if cfg.options.cbr {
             let rate: u32 = (0..2)
                 .filter(|i| cfg.enabled[*i])
@@ -666,7 +678,7 @@ impl Prefs {
                 tr("Сохранение", "Saving"),
                 &[Save, SaveShort, SaveMinute, SaveAll],
             ),
-            (tr("Запись", "Recording"), &[Screen, Mic, Pause]),
+            (tr("Запись", "Recording"), &[Record, Screen, Mic, Pause]),
             (tr("Окна", "Windows"), &[Menu, Trim, Settings, Folder]),
         ];
         let rows = groups.iter().flat_map(|(title, list)| {
@@ -1038,7 +1050,7 @@ impl App {
             );
             let mut width = r.width() - 48.;
             if video {
-                let ready = p.encoder_ready(&self.cfg);
+                let ready = p.encoder_ready(&self.cfg) && self.record.is_none();
                 row.add_enabled_ui(ready, |ui| {
                     if look::button(ui, tr("Применить", "Apply"), true).clicked() {
                         match self.apply(p.draft.clone()) {
@@ -1054,7 +1066,9 @@ impl App {
                 }
                 width -= 260.;
             }
-            let text = if p.error.is_empty() {
+            let text = if video && self.record.is_some() {
+                tr("Сначала останови запись", "Stop the recording first")
+            } else if p.error.is_empty() {
                 tr(
                     "Запись перезапустится, история очистится",
                     "Recording restarts and history is cleared",

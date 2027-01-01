@@ -56,6 +56,45 @@ impl Samples {
         self.count
     }
 
+    /// Append the packed form to a file. Returns its size.
+    pub fn store(&self, mut w: impl std::io::Write) -> std::io::Result<usize> {
+        let mut head = [0u8; 8];
+        head[..4].copy_from_slice(&(self.count as u32).to_le_bytes());
+        head[4..6].copy_from_slice(&self.peak.to_le_bytes());
+        head[6] = self.bits;
+        head[7] = u8::from(self.mono);
+        w.write_all(&head)?;
+        let words: Vec<u8> = self.words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        w.write_all(&words)?;
+        Ok(head.len() + words.len())
+    }
+    pub fn restore(mut r: impl std::io::Read) -> std::io::Result<Self> {
+        let bad = || std::io::Error::other("Damaged audio record");
+        let mut head = [0u8; 8];
+        r.read_exact(&mut head)?;
+        let count = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+        let (bits, mono) = (head[6], head[7] == 1);
+        // One packet is a few milliseconds. Anything huge is damage, not sound.
+        if ![2, 4, 8, 16].contains(&bits) || count > 48000 * 2 * 60 {
+            return Err(bad());
+        }
+        let per = (16 / usize::from(bits)) * if mono { 2 } else { 1 };
+        let mut data = vec![0u8; count.div_ceil(per) * 2];
+        r.read_exact(&mut data)?;
+        Ok(Self {
+            words: data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect(),
+            count,
+            peak: u16::from_le_bytes([head[4], head[5]]),
+            bits,
+            mono,
+        })
+    }
+
     /// Loudest absolute sample of the packet.
     pub fn peak(&self) -> u16 {
         self.peak
@@ -114,6 +153,11 @@ mod tests {
                 let samples = Samples::from(raw.clone());
                 assert_eq!(samples.len(), raw.len());
                 assert!(samples.bytes() <= raw.len() * 2);
+                let mut stored = Vec::new();
+                let size = samples.store(&mut stored).unwrap();
+                assert_eq!(size, stored.len());
+                let samples = Samples::restore(&stored[..]).unwrap();
+                assert!(Samples::restore(&stored[..size - 1]).is_err());
                 for start in [0, 1, 2, 7, 16, raw.len() - 1, raw.len(), raw.len() + 4] {
                     let mut out = vec![0; raw.len() + 1];
                     samples.mix(&mut out, start);

@@ -99,6 +99,36 @@ impl Pipe {
         }
         Ok(())
     }
+    fn write_pcm(&mut self, stop: &AtomicBool, samples: &[i16]) -> io::Result<()> {
+        // i16 is little endian on supported Windows targets.
+        let mut bytes =
+            unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2) };
+        while !bytes.is_empty() {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::other("Audio input closed early"));
+            }
+            match self.handle.write(&bytes[..bytes.len().min(32768)])? {
+                0 => thread::sleep(Duration::from_millis(2)),
+                n => bytes = &bytes[n..],
+            }
+        }
+        Ok(())
+    }
+    fn feed(mut self, stop: &AtomicBool, mut fill: Fill) -> io::Result<()> {
+        self.connect(stop)?;
+        let mut samples = vec![0i16; 96000];
+        loop {
+            samples.fill(0);
+            if !fill(&mut samples) {
+                break;
+            }
+            self.write_pcm(stop, &samples)?;
+        }
+        if unsafe { FlushFileBuffers(self.handle.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
     fn send(
         mut self,
         stop: Arc<AtomicBool>,
@@ -124,19 +154,7 @@ impl Pipe {
             for p in packets[head..].iter().take_while(|p| p.at < to) {
                 place(&mut samples, p, from);
             }
-            // i16 is little endian on supported Windows targets.
-            let mut bytes = unsafe {
-                std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2)
-            };
-            while !bytes.is_empty() {
-                if stop.load(Ordering::Acquire) {
-                    return Err(io::Error::other("Audio input closed early"));
-                }
-                match self.handle.write(&bytes[..bytes.len().min(32768)])? {
-                    0 => thread::sleep(Duration::from_millis(2)),
-                    n => bytes = &bytes[n..],
-                }
-            }
+            self.write_pcm(&stop, &samples)?;
         }
         if unsafe { FlushFileBuffers(self.handle.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
@@ -201,6 +219,124 @@ pub(crate) fn encode(
     }
     attempt(clip, path, tracks, mix, stems, edit, false)
 }
+fn pcm_input(pipe: &Pipe) -> [String; 12] {
+    [
+        "-f",
+        "s16le",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "1",
+        "-i",
+        &pipe.path,
+    ]
+    .map(String::from)
+}
+fn title(name: &str) -> String {
+    match name {
+        crate::audio::MIC_NAME => crate::language::tr("Микрофон", "Microphone"),
+        crate::audio::SYSTEM_NAME => crate::language::tr("Системный звук", "System audio"),
+        other => other,
+    }
+    .to_owned()
+}
+/// Encoding, mixing and names of `count` audio inputs that follow the video input.
+fn sound(count: usize, mut labels: Vec<String>, mix: bool, stems: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![];
+    if count > 0 {
+        args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
+    }
+    if mix {
+        let inputs = (1..=count)
+            .map(|i| format!("[{i}:a:0]"))
+            .collect::<String>();
+        args.extend([
+            "-filter_complex".into(),
+            format!(
+                "{inputs}amix=inputs={count}:normalize=0,alimiter=limit=0.95:level=0:latency=1[mix]"
+            ),
+            "-map".into(),
+            "[mix]".into(),
+        ]);
+    }
+    if stems {
+        for i in 1..=count {
+            args.extend(["-map".into(), format!("{i}:a:0")]);
+        }
+    } else {
+        labels.clear()
+    }
+    if mix {
+        labels.insert(0, crate::language::tr("Общий микс", "Full mix").into());
+    }
+    for (i, name) in labels.iter().enumerate() {
+        args.extend([
+            format!("-metadata:s:a:{i}"),
+            format!("handler_name={name}"),
+            format!("-metadata:s:a:{i}"),
+            format!("title={name}"),
+            format!("-disposition:a:{i}"),
+            if i == 0 { "default" } else { "0" }.into(),
+        ]);
+    }
+    args
+}
+/// Writes one second of a source, false after the last one.
+pub type Fill = Box<dyn FnMut(&mut [i16]) -> bool + Send>;
+/// Assemble a recorded stream on disk with its sound. Video is never re-encoded.
+pub fn join(
+    video: &std::path::Path,
+    codec: crate::buffer::Codec,
+    // Set when the stream was interrupted and its timestamps start over.
+    restamp: Option<u32>,
+    sources: Vec<(String, Fill)>,
+    mix: bool,
+    stems: bool,
+    path: &str,
+) -> Result<(), String> {
+    let mut args: Vec<String> = vec!["-f".into(), codec.format().into(), "-i".into()];
+    args.push(video.to_str().ok_or("Unsupported recording path")?.into());
+    let mut labels = vec![];
+    let mut pipes = vec![];
+    for (name, fill) in sources {
+        let pipe = Pipe::open().map_err(|e| e.to_string())?;
+        args.extend(pcm_input(&pipe));
+        labels.push(title(&name));
+        pipes.push((pipe, fill));
+    }
+    args.extend(["-map", "0:v:0", "-c:v", "copy"].map(String::from));
+    if let Some(fps) = restamp {
+        args.extend(["-bsf:v".into(), format!("setts=ts=N/({fps}*TB_OUT)")]);
+    }
+    if codec == crate::buffer::Codec::Hevc {
+        args.extend(["-tag:v", "hvc1"].map(String::from));
+    }
+    if !pipes.is_empty() {
+        args.extend(sound(pipes.len(), labels, mix, stems));
+    }
+    args.extend(["-n".into(), path.into()]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeders: Vec<_> = pipes
+        .into_iter()
+        .map(|(pipe, fill)| {
+            let token = stop.clone();
+            thread::spawn(move || pipe.feed(&token, fill))
+        })
+        .collect();
+    let result = capture::background(&args);
+    stop.store(true, Ordering::Release);
+    let mut fed = Ok(());
+    for f in feeders {
+        if let Err(e) = f.join().map_err(|_| "Pipe worker failed")? {
+            fed = Err(e.to_string());
+        }
+    }
+    result.and(fed)
+}
 fn attempt(
     clip: Clip,
     path: Option<&str>,
@@ -249,31 +385,8 @@ fn attempt(
     let mut labels = vec![];
     for (name, data) in selected {
         let pipe = Pipe::open().map_err(|e| e.to_string())?;
-        args.extend(
-            [
-                "-f",
-                "s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "1",
-                "-i",
-                &pipe.path,
-            ]
-            .map(String::from),
-        );
-        labels.push(
-            match name.as_str() {
-                crate::audio::MIC_NAME => crate::language::tr("Микрофон", "Microphone"),
-                crate::audio::SYSTEM_NAME => crate::language::tr("Системный звук", "System audio"),
-                other => other,
-            }
-            .to_owned(),
-        );
+        args.extend(pcm_input(&pipe));
+        labels.push(title(name));
         pipes.push((pipe, data));
     }
     let count = pipes.len();
@@ -328,42 +441,7 @@ fn attempt(
     if clip.codec() == crate::buffer::Codec::Hevc {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
-    if count > 0 {
-        args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
-    }
-    if mix {
-        let inputs = (1..=count)
-            .map(|i| format!("[{i}:a:0]"))
-            .collect::<String>();
-        args.extend([
-            "-filter_complex".into(),
-            format!(
-                "{inputs}amix=inputs={count}:normalize=0,alimiter=limit=0.95:level=0:latency=1[mix]"
-            ),
-            "-map".into(),
-            "[mix]".into(),
-        ]);
-    }
-    if stems {
-        for i in 1..=count {
-            args.extend(["-map".into(), format!("{i}:a:0")]);
-        }
-    } else {
-        labels.clear()
-    }
-    if mix {
-        labels.insert(0, crate::language::tr("Общий микс", "Full mix").into());
-    }
-    for (i, name) in labels.iter().enumerate() {
-        args.extend([
-            format!("-metadata:s:a:{i}"),
-            format!("handler_name={name}"),
-            format!("-metadata:s:a:{i}"),
-            format!("title={name}"),
-            format!("-disposition:a:{i}"),
-            if i == 0 { "default" } else { "0" }.into(),
-        ]);
-    }
+    args.extend(sound(count, labels, mix, stems));
     if let Some(path) = path {
         args.extend(["-n".into(), path.into()]);
     } else {

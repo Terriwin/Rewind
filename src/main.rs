@@ -24,6 +24,7 @@ mod pcm;
 mod preferences;
 mod profile;
 mod publication;
+mod record;
 mod shortcut;
 mod smoke;
 mod startup;
@@ -217,6 +218,9 @@ enum Event {
     Quick,
     Exit,
     Done(notify::Toast),
+    /// Writing ended, capture is no longer needed for it.
+    RecordClosed(record::Ending),
+    Recorded(Result<u64, String>, String),
     OpenPreferences,
     Space(u64),
     Clips(Vec<clips::Clip>),
@@ -389,7 +393,10 @@ struct App {
     // Frames painted since the window was asked to appear, while it is still cloaked.
     cloaked: Option<u8>,
     // Colour of the tray, window and shortcut icons as last drawn.
-    icon: Option<[u8; 3]>,
+    icon: Option<([u8; 3], bool)>,
+    record: Option<record::Recording>,
+    // Recordings whose files are still being assembled.
+    assembling: usize,
     rec: [Option<Recorder>; 2],
     frozen: [Clip; 2],
     // The same moments on both displays, for two-screen selections only.
@@ -617,6 +624,8 @@ impl App {
             hidden_at: None,
             cloaked: Some(0),
             icon: None,
+            record: None,
+            assembling: 0,
             cfg,
             rec: Default::default(),
             frozen: Default::default(),
@@ -645,6 +654,9 @@ impl App {
         if let Some((title, detail)) = trouble {
             a.warn(title, detail);
         }
+        if a.smoke.is_none() && !a.benchmark {
+            a.rescue(&ctx);
+        }
         if a.visible && a.smoke.is_none() {
             a.remember_game();
             a.cover();
@@ -669,12 +681,26 @@ impl App {
     /// Redraw the mark wherever Windows shows it. Cheap when the colour is unchanged.
     fn brand(&mut self, ctx: &egui::Context) {
         let color = look::readable(self.cfg.panel.accent);
-        if self.icon == Some(color) {
+        let recording = self.record.is_some();
+        if self.icon == Some((color, recording)) {
             return;
         }
-        self.icon = Some(color);
-        if let Ok(icon) = Icon::from_rgba(logo::pixels(32, color, false), 32, 32) {
+        let repaint = self.icon.is_none_or(|(c, _)| c != color);
+        self.icon = Some((color, recording));
+        let mut mark = logo::pixels(32, color, false);
+        if recording {
+            logo::badge(&mut mark, 32);
+        }
+        let _ = self._tray.set_tooltip(Some(if recording {
+            crate::language::tr("Rewind, идёт запись", "Rewind, recording")
+        } else {
+            "Rewind"
+        }));
+        if let Ok(icon) = Icon::from_rgba(mark, 32, 32) {
             let _ = self._tray.set_icon(Some(icon));
+        }
+        if !repaint {
+            return;
         }
         ctx.send_viewport_cmd(V::Icon(Some(std::sync::Arc::new(egui::IconData {
             rgba: logo::pixels(64, color, true),
@@ -747,6 +773,7 @@ impl App {
             Pause => self.pause(),
             Mic => self.toggle_mic(),
             Save => self.save(ctx, Some(self.cfg.options.last)),
+            Record => self.toggle_record(ctx),
             SaveShort => self.save(ctx, Some(15)),
             SaveMinute => self.save(ctx, Some(60)),
             SaveAll => self.save(ctx, Some(self.cfg.options.seconds)),
@@ -822,8 +849,8 @@ impl App {
         self.sleep_ticks = health::sleep_ticks();
         if self.smoke.is_none() {
             self.monitoring
-                .store(!self.cfg.paused, std::sync::atomic::Ordering::Release);
-            if !self.cfg.paused {
+                .store(self.capturing(), std::sync::atomic::Ordering::Release);
+            if self.capturing() {
                 self.health(display::modes());
             }
             return;
@@ -866,7 +893,13 @@ impl App {
     }
     fn pause(&mut self) {
         self.cfg.paused = !self.cfg.paused;
-        self.restart();
+        if self.record.is_some() {
+            // The recording keeps its encoder. Only the history comes or goes.
+            self.clear();
+            self.health(self.live_layout.modes);
+        } else {
+            self.restart();
+        }
         self.persist();
         if !self.visible {
             let (title, detail) = if self.cfg.paused {
@@ -883,10 +916,225 @@ impl App {
             self.say(title, detail, notify::Tone::Info);
         }
     }
+    /// Finish recordings left behind by a crash or a power cut.
+    fn rescue(&mut self, ctx: &egui::Context) {
+        let found = record::abandoned(&self.cfg.options.folder());
+        self.assembling += found.len();
+        if found.is_empty() {
+            return;
+        }
+        journal::write("assembling an interrupted recording");
+        let (c, t) = (ctx.clone(), self.tx.clone());
+        thread::spawn(move || {
+            for r in found {
+                let name = crate::language::tr("восстановлена после сбоя", "recovered");
+                post(&c, &t, Event::Recorded(r.rescue(), name.into()));
+            }
+        });
+    }
+    fn capturing(&self) -> bool {
+        !self.cfg.paused || self.record.is_some()
+    }
+    fn unfinished(&self) -> bool {
+        self.busy || self.record.is_some() || self.assembling > 0
+    }
+    /// Stop capture for good. Queued clips hold their own data.
+    fn release(&mut self) {
+        self.monitoring
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.rec = Default::default();
+        self.watches = Default::default();
+        self.engine = None;
+    }
+    fn toggle_record(&mut self, ctx: &egui::Context) {
+        if self.smoke.is_some() || self.exit != Exit::No {
+            return;
+        }
+        if let Some(r) = &mut self.record {
+            r.stop();
+            return;
+        }
+        if !self.visible {
+            self.remember_game();
+        }
+        let connected = self.live_layout.connected();
+        let screens: Vec<_> = (0..2)
+            .filter(|i| self.cfg.quick >= 2 || *i == self.cfg.quick)
+            .filter(|i| self.cfg.enabled[*i] && connected.contains(i))
+            .collect();
+        let title = crate::language::tr("Запись не началась", "Recording did not start");
+        if screens.is_empty() {
+            self.warn(
+                title,
+                crate::language::tr("Выбранный экран недоступен", "The screen is unavailable"),
+            );
+            return;
+        }
+        let game = self.game.clone().unwrap_or_else(game::desktop);
+        let plan = record::Plan {
+            options: self.cfg.options.for_recording(),
+            stamp: options::Stamp::now(game.clone()),
+            mix: self.cfg.sound.mix,
+            stems: self.cfg.sound.stems,
+            screens,
+        };
+        let (c, t) = (ctx.clone(), self.tx.clone());
+        let (c2, t2) = (ctx.clone(), self.tx.clone());
+        let started = record::Recording::start(
+            plan,
+            move |ending| post(&c, &t, Event::RecordClosed(ending)),
+            move |result| post(&c2, &t2, Event::Recorded(result, game)),
+        );
+        match started {
+            Ok(r) => self.record = Some(r),
+            Err(e) => {
+                self.warn(title, e);
+                return;
+            }
+        }
+        if self.cfg.paused {
+            self.restart();
+        } else if self.cfg.options.record_before {
+            self.head_start();
+        }
+        self.attach();
+        journal::write("recording started");
+        self.say(
+            crate::language::tr("Запись началась", "Recording started"),
+            match self.cfg.quick {
+                i @ 0..2 => self.live_layout.names[i].clone(),
+                _ => crate::language::tr("Оба экрана, два файла", "Both screens, two files").into(),
+            },
+            notify::Tone::Info,
+        );
+    }
+    /// Connect the recording to every buffer that does not feed it yet.
+    fn attach(&mut self) {
+        self.feed(None);
+    }
+    fn head_start(&mut self) {
+        self.feed(Some(self.cfg.options.last));
+    }
+    fn feed(&mut self, past: Option<usize>) {
+        let Some(mut r) = self.record.take() else {
+            return;
+        };
+        if !r.stopping {
+            let cut = past.map(|s| Instant::now() - Duration::from_secs(s as u64));
+            for screen in r.screens.clone() {
+                let Some(ring) = self.ring(screen) else {
+                    continue;
+                };
+                // Under one lock nothing is missed or repeated between past and future.
+                let mut ring = ring.lock().unwrap();
+                if ring.tap.is_some() {
+                    continue;
+                }
+                let tap = r.tap(screen);
+                if let Some(cut) = cut {
+                    for s in ring.snapshot().0.iter().filter(|s| s.end > cut) {
+                        tap.send(s);
+                    }
+                }
+                ring.tap = Some(tap);
+            }
+            if let Some(engine) = &self.engine {
+                let mut state = engine.state.lock().unwrap();
+                if state.tap.is_none() {
+                    let tx = r.sound();
+                    if let Some(cut) = cut {
+                        // A second more, because video seconds are stamped at their end.
+                        let cut = cut - Duration::from_secs(1);
+                        for (name, packets) in state.snapshot() {
+                            for p in packets.into_iter().filter(|p| p.at > cut) {
+                                let _ = tx.send(record::Feed::Audio(name.clone(), p));
+                            }
+                        }
+                    }
+                    state.tap = Some(tx);
+                }
+            }
+        }
+        self.record = Some(r);
+    }
+    fn record_closed(&mut self, ending: record::Ending) {
+        self.record = None;
+        self.assembling += 1;
+        for i in 0..2 {
+            if let Some(ring) = self.ring(i) {
+                ring.lock().unwrap().tap = None;
+            }
+        }
+        if let Some(engine) = &self.engine {
+            engine.state.lock().unwrap().tap = None;
+        }
+        match ending {
+            record::Ending::Asked => {}
+            record::Ending::DiskFull => self.warn(
+                crate::language::tr("Запись остановлена", "Recording stopped"),
+                crate::language::tr("На диске почти нет места", "The disk is almost full"),
+            ),
+            record::Ending::Failed => self.warn(
+                crate::language::tr("Запись прервалась", "Recording interrupted"),
+                crate::language::tr("Не удалось записать на диск", "Could not write to disk"),
+            ),
+        }
+        if self.exit != Exit::No {
+            self.release();
+        } else if self.cfg.paused {
+            self.restart();
+        }
+    }
+    fn recorded(&mut self, ctx: &egui::Context, result: Result<u64, String>, game: String) {
+        self.assembling = self.assembling.saturating_sub(1);
+        match result {
+            Ok(seconds) => {
+                if self.cfg.options.chime {
+                    notify::chime();
+                }
+                self.say(
+                    crate::language::tr("Запись сохранена", "Recording saved"),
+                    format!("{}, {game}", panel::duration(seconds as usize)),
+                    notify::Tone::Done,
+                );
+            }
+            Err(e) => {
+                journal::write("recording not assembled");
+                self.failed = true;
+                self.warn(
+                    crate::language::tr("Запись не собралась", "Recording not assembled"),
+                    e.lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(120)
+                        .collect::<String>(),
+                );
+            }
+        }
+        if self.visible {
+            self.refresh(ctx);
+        }
+        self.leave(ctx);
+    }
+    /// Close once everything asked for before Exit is on disk.
+    fn leave(&mut self, ctx: &egui::Context) {
+        if self.exit != Exit::AfterSaving || self.unfinished() {
+            return;
+        }
+        self.exit = Exit::Now;
+        // Leave time to read the failure notice.
+        let delay = if self.failed { 8 } else { 0 };
+        let (c, t) = (ctx.clone(), self.tx.clone());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(delay));
+            post(&c, &t, Event::Exit);
+        });
+    }
     /// Clips already requested are written before the process ends. Asking
     /// again closes at once.
     fn quit(&mut self, ctx: &egui::Context) {
-        if !self.busy || self.exit != Exit::No {
+        if !self.unfinished() || self.exit != Exit::No {
             self.exit = Exit::Now;
             ctx.send_viewport_cmd(V::Close);
             return;
@@ -896,12 +1144,11 @@ impl App {
         if self.visible {
             self.toggle(ctx);
         }
-        // Stop recording now. The queued clips hold their own data.
-        self.monitoring
-            .store(false, std::sync::atomic::Ordering::Release);
-        self.rec = Default::default();
-        self.watches = Default::default();
-        self.engine = None;
+        match &mut self.record {
+            // Capture goes on for the last second and ends with the recording.
+            Some(r) => r.stop(),
+            None => self.release(),
+        }
         let _ = self._tray.set_tooltip(Some(crate::language::tr(
             "Rewind • сохраняет клипы перед выходом",
             "Rewind • saving clips before exit",
@@ -932,6 +1179,9 @@ impl App {
     }
     /// Separate streams of one display, oldest first. Usually just one.
     fn pieces(&self, i: usize) -> Vec<Clip> {
+        if self.cfg.paused {
+            return Vec::new();
+        }
         self.watches[i]
             .older()
             .iter()
@@ -1391,7 +1641,12 @@ impl eframe::App for App {
                 continue;
             }
             // Only finish saving after Exit. Nothing may start recording again.
-            if self.exit != Exit::No && !matches!(event, Event::Exit | Event::Done(..)) {
+            if self.exit != Exit::No
+                && !matches!(
+                    event,
+                    Event::Exit | Event::Done(..) | Event::RecordClosed(_) | Event::Recorded(..)
+                )
+            {
                 continue;
             }
             match event {
@@ -1454,17 +1709,12 @@ impl eframe::App for App {
                     self.failed |= !saved;
                     if let Some(job) = self.queue.pop_front() {
                         self.export(ctx, job);
-                    } else if self.exit == Exit::AfterSaving {
-                        self.exit = Exit::Now;
-                        // Leave time to read the failure notice.
-                        let delay = if self.failed { 8 } else { 0 };
-                        let (c, t) = (ctx.clone(), self.tx.clone());
-                        thread::spawn(move || {
-                            thread::sleep(Duration::from_secs(delay));
-                            post(&c, &t, Event::Exit);
-                        });
+                    } else {
+                        self.leave(ctx);
                     }
                 }
+                Event::RecordClosed(ending) => self.record_closed(ending),
+                Event::Recorded(result, game) => self.recorded(ctx, result, game),
                 Event::Thumb(g, i, data) => {
                     if g == self.generation && data.len() == 480 * 270 * 3 {
                         self.thumbs[i] = Some(ctx.load_texture(
@@ -1478,7 +1728,10 @@ impl eframe::App for App {
         }
         self.brand(ctx);
         // Alt+F4 on the overlay follows the same rule as the tray menu.
-        if self.busy && self.exit != Exit::Now && ctx.input(|i| i.viewport().close_requested()) {
+        if self.unfinished()
+            && self.exit != Exit::Now
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(V::CancelClose);
             self.quit(ctx);
         }

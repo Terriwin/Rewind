@@ -293,6 +293,21 @@ impl Drop for Recorder {
         }
     }
 }
+/// Run FFmpeg on files below normal priority.
+pub fn background(args: &[String]) -> Result<(), String> {
+    let out = ff()
+        .creation_flags(0x08004000)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
 // Exports yield to the game. `input` holds decoder options for the piped clip.
 pub fn convert(clip: Clip, input: &[&str], args: &[&str]) -> Result<Vec<u8>, String> {
     run(clip, input, args, true)

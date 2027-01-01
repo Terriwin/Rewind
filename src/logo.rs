@@ -46,6 +46,20 @@ pub fn pixels(size: usize, color: [u8; 3], tile: bool) -> Vec<u8> {
     }
     out
 }
+/// A red dot with a clear edge in the lower right corner.
+#[allow(dead_code)] // Not needed by the build script.
+pub fn badge(rgba: &mut [u8], size: usize) {
+    let r = size as f32 * 0.25;
+    let center = size as f32 - r;
+    for (i, p) in rgba.chunks_mut(4).enumerate() {
+        let (x, y) = ((i % size) as f32 + 0.5, (i / size) as f32 + 0.5);
+        let d = ((x - center).powi(2) + (y - center).powi(2)).sqrt();
+        if d < r + 1.5 {
+            let a = (r - d + 0.5).clamp(0., 1.);
+            p.copy_from_slice(&[255, 70, 70, (a * 255.) as u8]);
+        }
+    }
+}
 pub const SIZES: [usize; 7] = [16, 20, 24, 32, 48, 64, 256];
 /// One image as stored in icon files and resources: header, BGRA rows upwards, empty mask.
 pub fn image(size: usize, color: [u8; 3]) -> Vec<u8> {

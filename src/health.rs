@@ -193,11 +193,20 @@ impl Watch {
             match launch() {
                 Ok(r) => {
                     // A different picture size cannot continue the same video stream.
-                    if let Some((old, ring)) = self.kept.take()
-                        && !(self.mode.is_some_and(|m| m.same_picture(old))
-                            && r.ring.lock().unwrap().resume(&ring.lock().unwrap()))
-                    {
-                        self.older.push(ring);
+                    if let Some((old, ring)) = self.kept.take() {
+                        let joined = {
+                            let (mut new, before) = (r.ring.lock().unwrap(), ring.lock().unwrap());
+                            let joined = self.mode.is_some_and(|m| m.same_picture(old))
+                                && new.resume(&before);
+                            new.tap = before
+                                .tap
+                                .clone()
+                                .map(|tap| if joined { tap } else { tap.next_part() });
+                            joined
+                        };
+                        if !joined {
+                            self.older.push(ring);
+                        }
                     }
                     *rec = Some(r);
                     self.started = Some(now);
@@ -282,7 +291,7 @@ impl crate::App {
             self.hidden_at = None;
             self.close_trim();
         }
-        if self.cfg.paused || self.smoke.is_some() || self.exit != crate::Exit::No {
+        if !self.capturing() || self.smoke.is_some() || self.exit != crate::Exit::No {
             return;
         }
 
@@ -339,6 +348,7 @@ impl crate::App {
                 crate::journal::write(&format!("screen {}: {event} {reason:?}", i + 1));
             }
         }
+        self.attach();
         let mut audio = self.engine.as_ref().map(|e| e.state.lock().unwrap());
         for w in &mut self.watches {
             w.older.retain(|r| r.lock().unwrap().oldest_end().is_some());
@@ -347,7 +357,12 @@ impl crate::App {
             .flat_map(|i| self.watches[i].older.iter().cloned().chain(self.ring(i)))
             .collect();
         let mut guards: Vec<_> = rings.iter().map(|r| r.lock().unwrap()).collect();
-        let seconds = self.cfg.options.seconds;
+        // Recording alone needs the encoder, not the history.
+        let seconds = if self.cfg.paused {
+            2
+        } else {
+            self.cfg.options.seconds
+        };
         if let Some(state) = audio.as_mut() {
             state.seconds = Some(seconds);
         }

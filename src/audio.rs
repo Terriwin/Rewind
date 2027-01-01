@@ -75,7 +75,7 @@ pub struct Packet {
     pub samples: crate::pcm::Samples,
 }
 // About -60 dBFS. Conversion noise and muted inputs stay below, speech and music do not.
-const AUDIBLE: u16 = 32;
+pub const AUDIBLE: u16 = 32;
 /// Whether a listener would hear anything between two moments. Packets are in time order.
 pub fn audible(packets: &[Packet], from: Instant, to: Instant) -> bool {
     let first = packets.partition_point(|p| {
@@ -98,6 +98,8 @@ pub struct State {
     pub seconds: Option<usize>,
     // Since when the open microphone has delivered only digital silence.
     pub mic_quiet: Option<Instant>,
+    /// Receives every packet while a recording runs.
+    pub tap: Option<mpsc::Sender<crate::record::Feed>>,
 }
 impl State {
     #[cfg(test)]
@@ -131,10 +133,11 @@ impl State {
         if !self.tracks.contains_key(name) {
             self.tracks.insert(name.into(), VecDeque::new());
         }
-        self.tracks
-            .get_mut(name)
-            .unwrap()
-            .push_back(Packet { at, samples });
+        let packet = Packet { at, samples };
+        if let Some(tap) = &self.tap {
+            let _ = tap.send(crate::record::Feed::Audio(name.into(), packet.clone()));
+        }
+        self.tracks.get_mut(name).unwrap().push_back(packet);
     }
     fn prune(&mut self) {
         self.prune_at(Instant::now());
