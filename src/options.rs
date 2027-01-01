@@ -70,6 +70,30 @@ impl Options {
             ..self.clone()
         }
     }
+    /// A name typed for one clip replaces the template. An empty one changes nothing.
+    pub fn named(&self, name: &str) -> Self {
+        let name = crate::game::clean(name);
+        let cut = name.len().saturating_sub(4);
+        let name = match name.get(cut..) {
+            Some(end) if end.eq_ignore_ascii_case(".mp4") => crate::game::clean(&name[..cut]),
+            _ => name,
+        };
+        if name.is_empty() {
+            return self.clone();
+        }
+        let mut options = Self {
+            template: name,
+            ..self.clone()
+        };
+        // Names such as CON belong to Windows.
+        if options
+            .filename(&Stamp::now(String::new()), "1", 0)
+            .is_err()
+        {
+            options.template.insert(0, '_');
+        }
+        options
+    }
     /// Where a clip of this moment goes.
     pub fn target(&self, stamp: &Stamp) -> PathBuf {
         if self.by_game && !stamp.game.is_empty() {
@@ -233,6 +257,17 @@ mod tests {
             o.template = bad.into();
             assert!(o.validate().is_err(), "{bad}");
         }
+        let typed = |name: &str| {
+            let named = Options::default().named(name);
+            named.filename(&stamp, "1", 0).unwrap()
+        };
+        assert_eq!(typed(" Победа: 1/5? "), "Победа 1 5.mp4");
+        assert_eq!(typed("clip.MP4"), "clip.mp4");
+        assert_eq!(typed("{game} CON"), "game CON.mp4");
+        assert_eq!(typed("con"), "_con.mp4");
+        assert_eq!(typed("..."), "Veloren 2026-03-08 20-51-35.mp4");
+        assert_eq!(typed(".mp4"), "Veloren 2026-03-08 20-51-35.mp4");
+        assert_eq!(typed(&"я".repeat(300)).chars().count(), 64);
         let dir = std::env::temp_dir().join(format!("rewind-names-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         o.folder = dir.to_string_lossy().into();

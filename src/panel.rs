@@ -373,7 +373,10 @@ impl App {
             self.view.edit = false;
             self.view.drag = None;
         } else if self.editor.open {
-            self.close_trim();
+            // The first press only leaves the name field.
+            if !std::mem::take(&mut self.editor.typing) {
+                self.close_trim();
+            }
         } else {
             self.toggle(ctx);
             return true;

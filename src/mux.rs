@@ -1,8 +1,9 @@
 //! Feed just the selected PCM interval into FFmpeg over local Windows pipes.
-// No temporary audio files. Whole-second single-screen cuts use stream copy.
+// No temporary audio files. Single-screen cuts copy the video and encode at most its
+// first second again.
 use crate::{
     audio::{Packet, Snapshot},
-    buffer::Clip,
+    buffer::{Clip, Codec, Segment},
     capture,
 };
 use std::{
@@ -134,13 +135,14 @@ impl Pipe {
         stop: Arc<AtomicBool>,
         mut packets: Vec<Packet>,
         start: Instant,
-        secs: usize,
+        tenths: usize,
     ) -> io::Result<()> {
         self.connect(&stop)?;
         packets.sort_by_key(|p| p.at);
         let mut samples = vec![0i16; 96000];
         let mut head = 0;
-        for second in 0..secs {
+        for second in 0..tenths.div_ceil(10) {
+            samples.truncate((tenths - second * 10).min(10) * 9600);
             let from = start + Duration::from_secs(second as u64);
             let to = from + Duration::from_secs(1);
             samples.fill(0);
@@ -183,6 +185,16 @@ pub struct Edit {
     pub trailing: usize,
     pub fps: u32,
     pub qp: u32,
+    /// Constant bitrate of the capture, so that a new first second matches the rest.
+    pub mbps: Option<u32>,
+}
+#[derive(Clone)]
+enum Video {
+    /// Starts with the first second encoded again. The rest is copied.
+    Copy(Clip),
+    Encode {
+        gpu: bool,
+    },
 }
 pub fn export(
     clip: Clip,
@@ -202,10 +214,27 @@ pub(crate) fn encode(
     stems: bool,
     edit: Edit,
 ) -> Result<Vec<u8>, String> {
+    if edit.right.is_none() && edit.leading + edit.trailing > 0 {
+        match opening(&clip, &edit).and_then(|video| {
+            let way = Video::Copy(video);
+            attempt(clip.clone(), path, tracks, mix, stems, edit.clone(), way)
+        }) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("Full export fallback: {_error}");
+                crate::journal::write("fast cut unavailable, encoding the whole part");
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
     let nvidia = |c: &Clip| c.backend() == crate::encoder::Backend::Nvenc;
     let reencodes = edit.right.is_some() || edit.leading + edit.trailing > 0;
     if reencodes && nvidia(&clip) && edit.right.as_ref().is_none_or(nvidia) {
-        match attempt(clip.clone(), path, tracks, mix, stems, edit.clone(), true) {
+        let way = Video::Encode { gpu: true };
+        match attempt(clip.clone(), path, tracks, mix, stems, edit.clone(), way) {
             Ok(bytes) => return Ok(bytes),
             Err(_error) => {
                 #[cfg(test)]
@@ -217,7 +246,97 @@ pub(crate) fn encode(
             }
         }
     }
-    attempt(clip, path, tracks, mix, stems, edit, false)
+    let way = Video::Encode { gpu: false };
+    attempt(clip, path, tracks, mix, stems, edit, way)
+}
+/// The clip without its `leading` tenths. Only the first second is encoded again, with the
+/// options of the capture. An error means the result could not be joined to the rest.
+fn opening(clip: &Clip, edit: &Edit) -> Result<Clip, String> {
+    let fps = clip.fps() as usize;
+    if fps == 0 || !fps.is_multiple_of(10) || clip.0.iter().any(|s| s.frames() != fps) {
+        return Err("Uneven seconds".into());
+    }
+    if edit.leading == 0 {
+        return Ok(clip.clone());
+    }
+    let (codec, old) = (clip.codec(), clip.0.first().ok_or("Empty clip")?);
+    let skip = edit.leading * fps / 10;
+    let rate = fps.to_string();
+    let mut args = vec![
+        "-vf".into(),
+        format!("trim=start_frame={skip},setpts=PTS-STARTPTS"),
+        "-pix_fmt".into(),
+        "nv12".into(),
+    ];
+    args.extend(clip.backend().args(codec, edit.qp, edit.mbps, true));
+    args.extend(
+        [
+            "-r",
+            &rate,
+            "-fps_mode",
+            "cfr",
+            "-g",
+            &rate,
+            "-f",
+            codec.format(),
+        ]
+        .map(String::from),
+    );
+    if codec != Codec::Av1 {
+        args.extend(["-muxdelay", "0"].map(String::from));
+    }
+    args.push("pipe:1".into());
+    let data = capture::convert(
+        clip.range(0, 1),
+        &[],
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    let new = Segment {
+        data: data.into(),
+        ..old.clone()
+    };
+    if new.frames() != fps - skip {
+        return Err("Unexpected first second".into());
+    }
+    // One MP4 track has one decoder configuration, so both parts must share it.
+    if clip.0.len() > 1 {
+        let [a, b] = thread::scope(|s| {
+            [&new, &clip.0[1]]
+                .map(|part| s.spawn(|| configuration(part)))
+                .map(|t| t.join().unwrap())
+        });
+        if a? != b? {
+            return Err("Different encoder configuration".into());
+        }
+    }
+    let mut result = clip.clone();
+    result.0[0] = new;
+    Ok(result)
+}
+/// Parameter sets of a second of video, or its AV1 sequence header.
+fn configuration(segment: &Segment) -> Result<Vec<u8>, String> {
+    let (units, format) = match segment.codec {
+        Codec::H264 => ("7-8", "h264"),
+        Codec::Hevc => ("32-34", "hevc"),
+        Codec::Av1 => ("1", "obu"),
+    };
+    let filter = format!("filter_units=pass_types={units}");
+    let args = [
+        "-frames:v",
+        "1",
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        &filter,
+        "-f",
+        format,
+        "pipe:1",
+    ];
+    let bytes = capture::convert(Clip(vec![segment.clone()]), &[], &args)?;
+    if bytes.is_empty() {
+        return Err("Missing encoder configuration".into());
+    }
+    Ok(bytes)
 }
 fn pcm_input(pipe: &Pipe) -> [String; 12] {
     [
@@ -290,7 +409,7 @@ pub type Fill = Box<dyn FnMut(&mut [i16]) -> bool + Send>;
 /// Assemble a recorded stream on disk with its sound. Video is never re-encoded.
 pub fn join(
     video: &std::path::Path,
-    codec: crate::buffer::Codec,
+    codec: Codec,
     // Set when the stream was interrupted and its timestamps start over.
     restamp: Option<u32>,
     sources: Vec<(String, Fill)>,
@@ -312,7 +431,7 @@ pub fn join(
     if let Some(fps) = restamp {
         args.extend(["-bsf:v".into(), format!("setts=ts=N/({fps}*TB_OUT)")]);
     }
-    if codec == crate::buffer::Codec::Hevc {
+    if codec == Codec::Hevc {
         args.extend(["-tag:v", "hvc1"].map(String::from));
     }
     if !pipes.is_empty() {
@@ -344,9 +463,11 @@ fn attempt(
     mut mix: bool,
     mut stems: bool,
     edit: Edit,
-    gpu: bool,
+    way: Video,
 ) -> Result<Vec<u8>, String> {
+    let gpu = matches!(way, Video::Encode { gpu: true });
     let secs = clip.0.len();
+    let tenths = secs * 10 - edit.leading - edit.trailing;
     let start = clip.0.first().ok_or("Empty clip")?.end - Duration::from_secs(1);
     let end = start + Duration::from_secs(secs as u64);
     let selected: Vec<_> = tracks
@@ -409,7 +530,20 @@ fn attempt(
     } else {
         args.extend(["-map".into(), "0:v:0".into()]);
     }
-    if wide || precise {
+    if let Video::Copy(_) = way {
+        let fps = clip.fps();
+        args.extend(
+            [
+                "-c:v",
+                "copy",
+                "-bsf:v",
+                &format!("setts=ts=N/({fps}*TB_OUT)"),
+                "-frames:v",
+                &(tenths * fps as usize / 10).to_string(),
+            ]
+            .map(String::from),
+        );
+    } else if wide || precise {
         let mut options = clip.backend().args(clip.codec(), edit.qp, None, false);
         if gpu && !wide {
             // Decoded frames stay in video memory, which only accepts its own format.
@@ -426,10 +560,7 @@ fn attempt(
                 "-ss".into(),
                 format!("{:.1}", edit.leading as f64 / 10.),
                 "-t".into(),
-                format!(
-                    "{:.1}",
-                    (secs * 10 - edit.leading - edit.trailing) as f64 / 10.
-                ),
+                format!("{:.1}", tenths as f64 / 10.),
             ]);
         }
     } else {
@@ -438,7 +569,7 @@ fn attempt(
             args.extend(["-bsf:v".into(), filter]);
         }
     }
-    if clip.codec() == crate::buffer::Codec::Hevc {
+    if clip.codec() == Codec::Hevc {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
     args.extend(sound(count, labels, mix, stems));
@@ -456,12 +587,20 @@ fn attempt(
             .map(String::from),
         );
     }
+    // A copied video already begins at the cut, so its sound has to as well.
+    let (clip, from, length) = match way {
+        Video::Copy(video) => {
+            let skip = Duration::from_millis(edit.leading as u64 * 100);
+            (video, start + skip, tenths)
+        }
+        Video::Encode { .. } => (clip, start, secs * 10),
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let mut writers: Vec<_> = pipes
         .into_iter()
         .map(|(p, d)| {
             let token = stop.clone();
-            thread::spawn(move || p.send(token, d, start, secs))
+            thread::spawn(move || p.send(token, d, from, length))
         })
         .collect();
     if let Some((pipe, right)) = video {
@@ -689,6 +828,7 @@ fn panorama() {
                 trailing: 8,
                 fps: 30,
                 qp: 21,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -741,6 +881,7 @@ fn live_panorama() {
             trailing: 4,
             fps: 60,
             qp: 21,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -776,7 +917,6 @@ fn live_panorama() {
 #[test]
 #[ignore = "Uses NVENC to verify a 32:9 cut on synthetic inputs"]
 fn nvenc_formats() {
-    use crate::buffer::Codec;
     for (codec, name) in [(Codec::Hevc, "hevc"), (Codec::Av1, "av1")] {
         let rec = capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
         thread::sleep(Duration::from_millis(4920));
@@ -811,6 +951,7 @@ fn nvenc_formats() {
                     trailing: if trim { 8 } else { 0 },
                     fps: 30,
                     qp: 21,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -854,7 +995,6 @@ fn nvenc_formats() {
 #[test]
 #[ignore = "Generate three synthetic MP4 fixtures under target for manual NLE checks"]
 fn premiere_samples() {
-    use crate::buffer::Codec;
     for codec in Codec::ALL {
         let rec = capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
         thread::sleep(Duration::from_millis(5750));
@@ -933,7 +1073,7 @@ fn premiere_samples() {
 }
 
 #[cfg(test)]
-fn interrupted(codec: crate::buffer::Codec) {
+fn interrupted(codec: Codec) {
     use std::process::Command;
     let start = || capture::Recorder::with_rate(0, 30, 21, true, None, codec).unwrap();
     let first = start();
@@ -981,6 +1121,7 @@ fn interrupted(codec: crate::buffer::Codec) {
                 trailing: trim,
                 fps: 30,
                 qp: 21,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1052,14 +1193,196 @@ fn interrupted(codec: crate::buffer::Codec) {
 }
 #[test]
 fn interrupted_h264() {
-    interrupted(crate::buffer::Codec::H264);
+    interrupted(Codec::H264);
 }
 #[test]
 #[ignore = "Uses NVENC to join HEVC and AV1 history after a restarted encoder"]
 fn interrupted_nvenc() {
     thread::scope(|s| {
-        for codec in [crate::buffer::Codec::Hevc, crate::buffer::Codec::Av1] {
+        for codec in [Codec::Hevc, Codec::Av1] {
             s.spawn(move || interrupted(codec));
         }
     });
+}
+
+/// Cuts must keep every frame, the sound in place and the copied picture untouched.
+#[cfg(test)]
+fn cut(codec: Codec, live: bool) {
+    use crate::capture::Source;
+    let fps = if live { 60 } else { 30 };
+    let source = if live {
+        let mode = crate::display::modes()[0].unwrap();
+        Source::Desktop {
+            adapter: mode.adapter,
+            output: mode.output,
+        }
+    } else {
+        Source::Synthetic
+    };
+    let route = crate::encoder::for_adapter(None, 0)[0];
+    let rec = capture::Recorder::routed(source, fps, 21, None, codec, route).unwrap();
+    thread::sleep(Duration::from_millis(6500));
+    let clip = rec.clip().last(4);
+    drop(rec);
+    assert_eq!(clip.0.len(), 4);
+    let start = clip.0[0].end - Duration::from_secs(1);
+    let tone: Vec<i16> = (0..192000)
+        .map(|i| if i / 96 % 2 == 0 { 6000 } else { -6000 })
+        .collect();
+    let tracks = Snapshot::from([(
+        "Voice".to_string(),
+        vec![Packet {
+            at: start + Duration::from_millis(1500),
+            samples: tone.into(),
+        }],
+    )]);
+    let read = |args: &[&str]| {
+        let out = capture::ff().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let hashes = |path: &str| -> Vec<String> {
+        String::from_utf8(read(&[
+            "-xerror", "-i", path, "-map", "0:v", "-f", "framemd5", "pipe:1",
+        ]))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.rsplit(',').next().unwrap().trim().to_owned())
+        .collect()
+    };
+    let name = |kind: &str| {
+        format!(
+            "target/cut-{}-{codec:?}-{live}-{kind}.mp4",
+            std::process::id()
+        )
+    };
+    let whole = name("whole");
+    capture::export(clip.clone(), &whole).unwrap();
+    let original = hashes(&whole);
+    std::fs::remove_file(&whole).unwrap();
+    let tenth = fps as usize / 10;
+    assert_eq!(original.len(), tenth * 40);
+    for (leading, trailing) in [(3, 8), (9, 9), (0, 4), (7, 0)] {
+        let edit = Edit {
+            leading,
+            trailing,
+            fps,
+            qp: 21,
+            ..Default::default()
+        };
+        let path = name("part");
+        let way = Video::Copy(opening(&clip, &edit).unwrap());
+        attempt(clip.clone(), Some(&path), &tracks, true, true, edit, way).unwrap();
+        let part = hashes(&path);
+        assert_eq!(part.len(), (40 - leading - trailing) * tenth);
+        // Everything after the new first second is the recorded picture, bit for bit.
+        let copied = if leading == 0 {
+            0
+        } else {
+            (10 - leading) * tenth
+        };
+        let from = leading * tenth + copied;
+        assert!(part[copied..] == original[from..from + part.len() - copied]);
+        let pcm = read(&[
+            "-i", &path, "-map", "0:a:0", "-ac", "1", "-f", "s16le", "pipe:1",
+        ]);
+        let onset = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|b| i16::from_le_bytes(*b).unsigned_abs() > 2500)
+            .unwrap() as f64
+            / 48000.;
+        let expected = 1.5 - leading as f64 / 10.;
+        assert!((onset - expected).abs() < 0.03, "{onset} {expected}");
+        let length = pcm.len() as f64 / 96000.;
+        assert!(
+            (length - (40 - leading - trailing) as f64 / 10.).abs() < 0.03,
+            "{length}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    // A five minute cut, the way it was saved before and now.
+    if live {
+        let mut long = Clip::default();
+        for i in 0..300u32 {
+            let mut s = clip.0[i as usize % 4].clone();
+            s.end = start + Duration::from_secs(u64::from(i) + 1);
+            s.run = i;
+            long.0.push(s);
+        }
+        let noise: Vec<i16> = (0..96000 * 300u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 20) as i16)
+            .collect();
+        let packet = Packet {
+            at: start,
+            samples: noise.into(),
+        };
+        let tracks: Snapshot = ["A", "B", "C"]
+            .map(|n| (n.to_string(), vec![packet.clone()]))
+            .into();
+        let edit = Edit {
+            leading: 3,
+            trailing: 4,
+            fps,
+            qp: 21,
+            ..Default::default()
+        };
+        for fast in [false, true] {
+            let path = name("long");
+            let begun = Instant::now();
+            let way = if fast {
+                Video::Copy(opening(&long, &edit).unwrap())
+            } else {
+                Video::Encode { gpu: true }
+            };
+            println!("first second {:?}", begun.elapsed());
+            attempt(
+                long.clone(),
+                Some(&path),
+                &tracks,
+                true,
+                true,
+                edit.clone(),
+                way,
+            )
+            .unwrap();
+            println!("fast={fast} {:?}", begun.elapsed());
+            std::fs::remove_file(&path).unwrap();
+        }
+        let begun = Instant::now();
+        let path = name("silent");
+        let way = Video::Copy(opening(&long, &edit).unwrap());
+        attempt(
+            long.clone(),
+            Some(&path),
+            &Snapshot::new(),
+            true,
+            true,
+            edit,
+            way,
+        )
+        .unwrap();
+        println!("without sound {:?}", begun.elapsed());
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+#[test]
+#[ignore = "Uses NVENC to cut synthetic video without encoding it whole"]
+fn cut_formats() {
+    thread::scope(|s| {
+        for codec in Codec::ALL {
+            s.spawn(move || cut(codec, false));
+        }
+    });
+}
+#[test]
+#[ignore = "Records the desktop for a few seconds, cuts it and deletes the files"]
+fn cut_live() {
+    cut(Codec::H264, true);
 }

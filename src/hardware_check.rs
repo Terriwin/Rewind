@@ -56,6 +56,7 @@ fn roundtrip(backend: Backend, codec: Codec, rate: Option<u32>) -> Result<(), &'
             fps: 30,
             qp: 21,
             right: None,
+            ..Default::default()
         },
     )
     .map_err(|_| "export")?;

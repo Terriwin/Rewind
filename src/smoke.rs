@@ -163,6 +163,7 @@ impl App {
                     );
                 }
                 self.editor.muted = true;
+                self.editor.name = "Финал".into();
                 self.decode(true);
             }
             3 => {

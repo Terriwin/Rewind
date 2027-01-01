@@ -50,6 +50,22 @@ pub struct Segment {
     // Changes when capture restarted or seconds were skipped before this segment.
     pub run: u32,
 }
+impl Segment {
+    /// Coded frames: one PES packet each in a transport stream, one record each in IVF.
+    pub fn frames(&self) -> usize {
+        if self.codec != Codec::Av1 {
+            let (packets, _) = self.data.as_chunks::<TS>();
+            let video = |p: &&[u8; TS]| p[1] & 0x5f == 0x41 && p[2] == 0;
+            return packets.iter().filter(video).count();
+        }
+        let (mut at, mut count) = (32, 0);
+        while let Some(size) = self.data.get(at..at + 4) {
+            at += 12 + u32::from_le_bytes(size.try_into().unwrap()) as usize;
+            count += 1;
+        }
+        count
+    }
+}
 #[derive(Default)]
 pub struct Ring {
     pub codec: Codec,

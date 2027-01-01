@@ -12,11 +12,16 @@ use std::time::{Duration, Instant};
 const COLUMNS: usize = 200;
 const RAIL: f32 = 60.;
 const HANDLE: f32 = 14.;
+const NAME: f32 = 60.;
 #[derive(Default)]
 pub struct Editor {
     pub open: bool,
     pub pos: usize,
     pub muted: bool,
+    /// File name for the next saved part. Empty means the usual template.
+    pub name: String,
+    /// The name field had the keyboard in the last frame.
+    pub typing: bool,
     player: Option<Player>,
     image: Option<TextureHandle>,
     seek: Option<Instant>,
@@ -48,6 +53,7 @@ impl App {
             open: true,
             pos: self.start,
             muted: self.editor.muted,
+            name: std::mem::take(&mut self.editor.name),
             ..Default::default()
         };
         self.decode(false);
@@ -193,8 +199,8 @@ impl App {
             .map(|(name, _)| name.clone())
             .collect()
     }
-    /// Size of the selection before muxing, and whether it will be re-encoded.
-    fn estimate(&self, sources: usize) -> (f64, bool) {
+    /// Size of the selection before muxing.
+    fn estimate(&self, sources: usize) -> f64 {
         let n = self.len();
         let seconds = (self.end - self.start) as f64 / 10.;
         let mut bytes = 0.;
@@ -214,10 +220,7 @@ impl App {
             let copies = if self.chosen == 3 { 1 } else { files };
             bytes += (tracks * copies) as f64 * 24000. * seconds;
         }
-        (
-            bytes,
-            self.chosen == 3 || !self.start.is_multiple_of(10) || !self.end.is_multiple_of(10),
-        )
+        bytes
     }
     pub fn trim(&mut self, ui: &mut Ui) {
         self.transport(ui);
@@ -284,7 +287,7 @@ impl App {
         } else {
             (lines as f32 * 44. + 16.).min(area.height() * 0.3)
         };
-        let below = 48. + RAIL + sound + BAR + 1.;
+        let below = 48. + RAIL + sound + NAME + BAR + 1.;
         let height = (area.bottom() - ui.min_rect().bottom() - below).max(120.);
         let (rect, response) =
             ui.allocate_exact_size(vec2(area.width(), height), egui::Sense::click());
@@ -317,21 +320,35 @@ impl App {
             self.tracks(ui, &names, &heard, columns, sound);
         }
         let bottom = egui::Rect::from_min_max(pos2(area.left(), area.bottom() - BAR), area.max);
+        let entered = self.name_field(
+            ui,
+            egui::Rect::from_min_max(
+                pos2(area.left() + PAD, bottom.top() - NAME + 6.),
+                pos2(area.right() - PAD, bottom.top() - 12.),
+            ),
+        );
         ui.painter().rect_filled(
             egui::Rect::from_min_size(bottom.min - vec2(0., 1.), vec2(area.width(), 1.)),
             0,
             look::line(),
         );
         let used = heard.iter().filter(|n| !self.omit.contains(*n)).count();
-        let (bytes, again) = self.estimate(used);
+        let bytes = self.estimate(used);
         let mut text = tr_format!(
             "Выбрано {}, около {:.0} МБ",
             "Selected {}, about {:.0} MB",
             stamp(self.end - self.start),
             (bytes / 1048576.).max(1.)
         );
-        if again {
+        if self.chosen == 3 {
             text += tr(", с перекодированием", ", re-encoded");
+        }
+        if self.busy {
+            text = tr(
+                "Сохраняю в фоне, можно закрывать",
+                "Saving in the background, you can close this",
+            )
+            .into();
         }
         look::fit(
             ui.painter(),
@@ -347,11 +364,31 @@ impl App {
                 .max_rect(bottom)
                 .layout(egui::Layout::right_to_left(egui::Align::Min)),
         );
-        if look::button(&mut child, tr("Сохранить отрезок", "Save part"), true).clicked()
+        if look::button(&mut child, tr("Сохранить отрезок", "Save part"), true).clicked() || entered
         {
             self.editor.pause();
             self.save(ui.ctx(), None);
         }
+    }
+    /// True when Enter was pressed in the field.
+    fn name_field(&mut self, ui: &mut Ui, rect: egui::Rect) -> bool {
+        let field = ui.put(
+            rect,
+            egui::TextEdit::singleline(&mut self.editor.name)
+                .hint_text(tr("Название клипа", "Clip name"))
+                .char_limit(60)
+                .margin(vec2(12., 11.)),
+        );
+        self.editor.typing = field.has_focus();
+        if self.editor.typing {
+            ui.painter().rect_stroke(
+                field.rect,
+                0,
+                Stroke::new(2., look::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
     }
     fn controls(&mut self, ui: &mut Ui, n: usize) {
         let typing = ui.ctx().text_edit_focused() || self.prefs.is_some();

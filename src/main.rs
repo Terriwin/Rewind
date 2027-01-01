@@ -294,6 +294,8 @@ struct Job {
     qp: u32,
     fps: [u32; 2],
     options: options::Options,
+    /// The name was typed by hand.
+    named: bool,
     stamp: options::Stamp,
     note: Option<String>,
 }
@@ -1396,8 +1398,14 @@ impl App {
             self.layout.order
         };
         let qp = self.cfg.qp;
-        let options = self.cfg.options.clone();
+        let name = if quick {
+            String::new()
+        } else {
+            std::mem::take(&mut self.editor.name)
+        };
+        let options = self.cfg.options.named(&name);
         let job = Job {
+            named: options.template != self.cfg.options.template,
             parts,
             wide,
             tracks,
@@ -1443,6 +1451,7 @@ impl App {
             qp,
             fps,
             options,
+            named,
             stamp,
             note,
         } = job;
@@ -1452,7 +1461,15 @@ impl App {
         let done = self.toast(
             note.as_deref()
                 .unwrap_or(crate::language::tr("Клип сохранён", "Clip saved")),
-            format!("{}, {}", panel::duration(length), stamp.game()),
+            format!(
+                "{}, {}",
+                panel::duration(length),
+                if named {
+                    &options.template
+                } else {
+                    stamp.game()
+                }
+            ),
             notify::Tone::Done,
         );
         let (t, c) = (self.tx.clone(), ctx.clone());
@@ -1498,6 +1515,7 @@ impl App {
                             qp,
                             leading,
                             trailing,
+                            ..Default::default()
                         },
                     )?;
                     return batch.publish();
@@ -1523,6 +1541,7 @@ impl App {
                         mux::Edit {
                             qp,
                             fps: fps[i],
+                            mbps: options.cbr.then_some(options.mbps[i]),
                             leading,
                             trailing,
                             ..Default::default()

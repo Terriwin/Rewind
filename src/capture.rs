@@ -336,8 +336,15 @@ fn run(clip: Clip, input: &[&str], args: &[&str], background: bool) -> Result<Ve
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
-    if args.contains(&"copy") {
-        result.map_err(|e| e.to_string())?
+    // With a fixed number of frames the rest of the input may stay unread.
+    let enough = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::BrokenPipe && args.contains(&"-frames:v")
+    };
+    if args.contains(&"copy")
+        && let Err(e) = result
+        && !enough(&e)
+    {
+        return Err(e.to_string());
     }
     Ok(out.stdout)
 }
