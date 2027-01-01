@@ -28,13 +28,22 @@ $files = [ordered]@{
 }
 $archive = Join-Path $stage 'payload.cab'
 if (!$ReuseCab) {
+    # Panic messages contain source paths. Keep the name of the Windows user out of them.
+    # This variable replaces the flags of .cargo/config.toml, so the static runtime is repeated.
+    $flags = @('-Ctarget-feature=+crt-static')
+    foreach ($pair in @(@($env:USERPROFILE,'~'),@($root,'rewind'))) {$flags += "--remap-path-prefix=$($pair[0])=$($pair[1])"}
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
     Push-Location $root
     try {
         cargo build --release --locked --offline
         if ($LASTEXITCODE) {throw 'Release build failed'}
         cargo build --profile portable --features portable --locked --offline
         if ($LASTEXITCODE) {throw 'Portable build failed'}
-    } finally {Pop-Location}
+        foreach ($exe in 'target\release\rewind.exe','target\portable\rewind.exe') {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $root $exe)))
+            if ($text.IndexOf($env:USERPROFILE,[StringComparison]::OrdinalIgnoreCase) -ge 0) {throw "User path left in $exe"}
+        }
+    } finally {Pop-Location; Remove-Item Env:CARGO_ENCODED_RUSTFLAGS}
     if (!((& $FFmpeg -hide_banner -encoders 2>$null) -match 'h264_nvenc')) {throw 'FFmpeg needs h264_nvenc'}
     if (!((& $FFmpeg -hide_banner -filters 2>$null) -match 'ddagrab')) {throw 'FFmpeg needs ddagrab'}
     $ddf = @('.OPTION EXPLICIT','.Set CabinetNameTemplate=payload.cab','.Set DiskDirectoryTemplate=.','.Set MaxDiskSize=0','.Set MaxCabinetSize=0','.Set Cabinet=on','.Set Compress=on','.Set CompressionType=MSZIP')
