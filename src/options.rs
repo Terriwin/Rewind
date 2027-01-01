@@ -39,7 +39,7 @@ impl Default for Options {
             template: TEMPLATE.into(),
             by_game: true,
             last: 30,
-            record_on_start: true,
+            record_on_start: false,
             notify: true,
             chime: false,
             mic_key: String::new(),

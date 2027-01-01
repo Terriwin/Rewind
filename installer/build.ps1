@@ -95,6 +95,7 @@ Invoke-MsiMethod $summary Persist
 # Keep the upgrade code and component IDs across releases. Allocate a product ID per version.
 $upgrade='{0CC8DE02-761A-4164-9281-56A6F10B5E4D}'
 $product = switch ($version) {
+    '0.11.1' {'{D0FDE8EB-A4C5-40A4-A1D3-7BEAE104CBA5}'}
     '0.11.0' {'{448E5585-82BE-488D-9855-8B728190EFA8}'}
     '0.10.2' {'{47C43300-F2DC-4FB8-AEFA-23B3159BE0A2}'}
     '0.6.0' {'{18533143-F45C-48F2-8432-2272CE67A906}'}
@@ -103,8 +104,14 @@ $product = switch ($version) {
 Add-MsiTable Property 'Property:s72 Value:l0' Property @(
     "ProductCode~$product","UpgradeCode~$upgrade",'ProductName~Rewind',"ProductVersion~$version",
     'ProductLanguage~1049','Manufacturer~Rewind','ARPNOMODIFY~1','ARPNOREPAIR~1',
-    'SecureCustomProperties~OLDERREWIND;NEWERREWIND;APPDIR;ADD_TO_PATH','DefaultUIFont~Normal'
+    'ARPPRODUCTICON~rewind.ico','SecureCustomProperties~OLDERREWIND;NEWERREWIND;APPDIR;ADD_TO_PATH','DefaultUIFont~Normal'
 )
+# The icon of the entry in installed programs. Streams are imported from a folder named after the table.
+$icons=Join-Path $stage 'Icon'
+New-Item -ItemType Directory -Force $icons | Out-Null
+$draw=Start-Process -FilePath $files['RewindExe'][1] -ArgumentList "--write-icon `"$icons\rewind.ico`"" -Wait -PassThru
+if ($draw.ExitCode) {throw 'Icon was not written'}
+Add-MsiTable Icon 'Name:s72 Data:v0' Name @('rewind.ico~rewind.ico')
 Add-MsiTable Directory 'Directory:s72 Directory_Parent:S72 DefaultDir:l255' Directory @(
     'TARGETDIR~~SourceDir','LocalAppDataFolder~TARGETDIR~.','Programs~LocalAppDataFolder~Programs',
     'APPDIR~Programs~Rewind','ProgramMenuFolder~TARGETDIR~.'
@@ -169,7 +176,7 @@ $controls = @(
     'Welcome~Heading~Text~18~12~330~28~3~~{\Title}Rewind [ProductVersion]~~',
     'Welcome~Lead~Text~19~46~332~20~3~~{\Lead}Сохраняйте лучшие моменты игры уже после того, как они случились~~',
     'Welcome~Body~Text~19~70~328~39~3~~Rewind установится для текущего пользователя. Ярлык появится в меню «Пуск». В комплекте есть FFmpeg.~~',
-    'Welcome~Info~Text~19~112~330~50~3~~При запуске Rewind начинает записывать экраны, звук приложений и микрофон в оперативную память. На диск попадает только то, что вы сохраните. Автозапуск не включается.~~',
+    'Welcome~Info~Text~19~112~330~50~3~~При запуске Rewind начинает записывать экраны, звук приложений и микрофон в оперативную память. На диск попадает только то, что вы сохраните. При первом запуске включается автозапуск, его можно отключить в настройках.~~',
     'Welcome~Label~Text~19~161~330~14~3~~Выберите отдельную папку Rewind с правом записи~~',
     'Welcome~Folder~PathEdit~19~178~250~18~3~APPDIR~~Choose~',
     'Welcome~Choose~PushButton~275~177~76~20~3~~Обзор…~Path~',

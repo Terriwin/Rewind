@@ -2,6 +2,7 @@
 //! recording parameters, which restart capture and therefore ask first.
 use crate::{
     App, OverlayCapture, Settings,
+    apply::Action,
     audio::Mode,
     buffer::Codec,
     compat::Report,
@@ -41,18 +42,10 @@ impl Support {
         })
     }
 }
-/// Which shortcut a row edits, in the order of `Settings::keys`.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Slot {
-    Pause,
-    Save,
-    Mic,
-    Menu,
-}
 pub struct Prefs {
     pub draft: Settings,
     pub page: usize,
-    pub capture: Option<Slot>,
+    pub capture: Option<Action>,
     // The last draft that could not be applied, so it is not retried every frame.
     refused: Option<Settings>,
     error: String,
@@ -206,14 +199,6 @@ impl Prefs {
             pending: None,
             support: Support::default(),
             probes: None,
-        }
-    }
-    fn key(&mut self, slot: Slot) -> &mut String {
-        match slot {
-            Slot::Pause => &mut self.draft.binds[0],
-            Slot::Save => &mut self.draft.binds[1],
-            Slot::Mic => &mut self.draft.options.mic_key,
-            Slot::Menu => &mut self.draft.options.menu_key,
         }
     }
     fn probe(&mut self, ctx: &egui::Context) {
@@ -673,27 +658,36 @@ impl Prefs {
         );
         browse
     }
-    fn shortcuts(&mut self, ui: &mut Ui) -> Option<Slot> {
+    fn shortcuts(&mut self, ui: &mut Ui) -> Option<Action> {
         let mut start = None;
-        for (slot, name) in [
+        use Action::*;
+        let groups: [(&str, &[Action]); 3] = [
             (
-                Slot::Menu,
-                tr("Показать или скрыть панель", "Show or hide the panel"),
+                tr("Сохранение", "Saving"),
+                &[Save, SaveShort, SaveMinute, SaveAll],
             ),
-            (Slot::Save, tr("Сохранить откат", "Save replay")),
-            (
-                Slot::Pause,
-                tr("Включить или выключить откаты", "Turn replays on or off"),
-            ),
-            (Slot::Mic, tr("Микрофон", "Microphone")),
-        ] {
+            (tr("Запись", "Recording"), &[Screen, Mic, Pause]),
+            (tr("Окна", "Windows"), &[Menu, Trim, Settings, Folder]),
+        ];
+        let rows = groups.iter().flat_map(|(title, list)| {
+            list.iter()
+                .enumerate()
+                .map(move |(i, a)| (*a, (i == 0).then_some(*title)))
+        });
+        for (slot, heading) in rows {
+            let name = slot.name();
+            if let Some(title) = heading {
+                ui.add_space(18.);
+                look::note(ui, title, look::dim());
+                ui.add_space(2.);
+            }
             let waiting = self.capture == Some(slot);
             let label = if waiting {
                 tr("Нажми клавиши…", "Press keys…").to_owned()
-            } else if self.key(slot).trim().is_empty() {
+            } else if self.draft.key(slot).trim().is_empty() {
                 tr("Не назначено", "Not set").into()
             } else {
-                self.key(slot).trim().replace('+', " + ")
+                self.draft.key(slot).trim().replace('+', " + ")
             };
             op(ui, name, "", |ui| {
                 ui.push_id(name, |ui| {
@@ -799,6 +793,7 @@ impl Prefs {
 /// Ready colours and a free choice, laid out right to left.
 fn colors(ui: &mut Ui, value: &mut [u8; 3]) {
     const READY: [[u8; 3]; 8] = [
+        look::VIOLET,
         look::BLUE,
         [72, 207, 173],
         [126, 211, 90],
@@ -806,7 +801,6 @@ fn colors(ui: &mut Ui, value: &mut [u8; 3]) {
         [255, 145, 77],
         [255, 107, 107],
         [255, 130, 190],
-        [176, 140, 255],
     ];
     let mut own = *value;
     ui.scope(|ui| {
@@ -870,9 +864,11 @@ fn preview(ui: &Ui, rect: Rect, d: &Design, shot: Option<&egui::TextureHandle>) 
     p.rect_filled(side, 0, look::surface(look::SOLID, 0.));
     let head = Rect::from_min_size(side.min, vec2(250., 42.));
     p.rect_filled(head, 0, C::from_white_alpha(10));
+    let mark = pos2(head.left() + PAD + 10., head.center().y);
+    look::logo(&p, mark, 24., look::accent());
     look::text(
         &p,
-        pos2(head.left() + PAD, head.center().y),
+        pos2(head.left() + PAD + 36., head.center().y),
         Align2::LEFT_CENTER,
         "Rewind",
         look::semibold(15.),
@@ -1108,7 +1104,7 @@ impl App {
             self.close_settings();
         }
     }
-    fn listen(&mut self, ctx: &egui::Context, p: &mut Prefs, slot: Slot) {
+    fn listen(&mut self, ctx: &egui::Context, p: &mut Prefs, slot: Action) {
         let pressed = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
                 egui::Event::Key {
@@ -1125,14 +1121,14 @@ impl App {
         let Some((key, modifiers)) = pressed else {
             return;
         };
-        let old = p.key(slot).clone();
+        let old = p.draft.key_mut(slot).clone();
         if matches!(key, Key::Backspace | Key::Delete) && modifiers.is_none() {
             // Without this key there would be no way back except the tray.
-            if slot != Slot::Menu {
-                p.key(slot).clear();
+            if slot != Action::Menu {
+                p.draft.key_mut(slot).clear();
             }
         } else if let Some(text) = combination(key, modifiers) {
-            *p.key(slot) = text;
+            *p.draft.key_mut(slot) = text;
         } else {
             p.error = tr(
                 "Добавь Ctrl или Alt, либо возьми клавишу F1–F12",
@@ -1144,7 +1140,7 @@ impl App {
         p.error.clear();
         if let Err(e) = p.draft.checked_keys() {
             p.error = e;
-            *p.key(slot) = old;
+            *p.draft.key_mut(slot) = old;
         }
         p.capture = None;
         self.bind();
@@ -1168,15 +1164,9 @@ impl App {
             Err(e) => {
                 // A taken shortcut goes back to the one that works.
                 if next.keys() != self.cfg.keys() {
-                    p.draft.binds.clone_from(&self.cfg.binds);
-                    p.draft
-                        .options
-                        .mic_key
-                        .clone_from(&self.cfg.options.mic_key);
-                    p.draft
-                        .options
-                        .menu_key
-                        .clone_from(&self.cfg.options.menu_key);
+                    for action in Action::ALL {
+                        *p.draft.key_mut(action) = self.cfg.key(action).to_owned();
+                    }
                 }
                 p.error = e;
                 p.refused = Some(next);

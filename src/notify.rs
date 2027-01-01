@@ -269,7 +269,7 @@ fn notice_window() {
         detail: "30 с, Veloren".into(),
         tone,
         clear: 0,
-        accent: crate::look::BLUE,
+        accent: crate::look::VIOLET,
         shared: false,
     };
     show(toast("Клип сохранён", Tone::Done));

@@ -14,6 +14,7 @@ mod game;
 mod hardware_check;
 mod health;
 mod journal;
+mod logo;
 mod look;
 mod metrics;
 mod notify;
@@ -23,6 +24,7 @@ mod pcm;
 mod preferences;
 mod profile;
 mod publication;
+mod shortcut;
 mod smoke;
 mod startup;
 use buffer::Clip;
@@ -144,6 +146,8 @@ struct Settings {
     quick: usize,
     binds: [String; 2],
     #[serde(default)]
+    more_keys: std::collections::BTreeMap<apply::Action, String>,
+    #[serde(default)]
     options: options::Options,
     #[serde(default)]
     panel: panel::Design,
@@ -160,6 +164,7 @@ impl Default for Settings {
             paused: false,
             quick: display::detect().primary,
             binds: Default::default(),
+            more_keys: Default::default(),
             options: Default::default(),
             panel: Default::default(),
         }
@@ -383,6 +388,8 @@ struct App {
     hidden_at: Option<Instant>,
     // Frames painted since the window was asked to appear, while it is still cloaked.
     cloaked: Option<u8>,
+    // Colour of the tray, window and shortcut icons as last drawn.
+    icon: Option<[u8; 3]>,
     rec: [Option<Recorder>; 2],
     frozen: [Clip; 2],
     // The same moments on both displays, for two-screen selections only.
@@ -452,20 +459,14 @@ impl App {
             menu.append(&item)?;
             items.push(item);
         }
-        let mut rgba = vec![];
-        for y in 0i32..32 {
-            for x in 0i32..32 {
-                let on = [4, 15]
-                    .iter()
-                    .any(|a| x >= *a && x <= a + 11 && (y - 16).abs() <= x - a);
-                let v = if on { 245 } else { 26 };
-                rgba.extend([v, v, v, 255]);
-            }
-        }
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Rewind")
-            .with_icon(Icon::from_rgba(rgba, 32, 32)?)
+            .with_icon(Icon::from_rgba(
+                logo::pixels(32, look::VIOLET, false),
+                32,
+                32,
+            )?)
             .build()?;
         let (c, t) = (ctx.clone(), tx.clone());
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -510,8 +511,18 @@ impl App {
                 ..Settings::default()
             }
         } else {
+            // Only a real installation registers itself, and only the very first time.
+            let first = profile::portable_dir().is_none()
+                && std::env::var_os("REWIND_INSTANCE").is_none()
+                && !profile::path().exists();
             match profile::open() {
                 Ok((mut cfg, recovered)) => {
+                    if first {
+                        if startup::set(true).is_err() {
+                            journal::write("startup registration failed");
+                        }
+                        let _ = cfg.save();
+                    }
                     if !recovered && cfg.options.record_on_start {
                         cfg.paused = false;
                     }
@@ -605,6 +616,7 @@ impl App {
             grace: None,
             hidden_at: None,
             cloaked: Some(0),
+            icon: None,
             cfg,
             rec: Default::default(),
             frozen: Default::default(),
@@ -654,6 +666,26 @@ impl App {
             item.set_text(label);
         }
     }
+    /// Redraw the mark wherever Windows shows it. Cheap when the colour is unchanged.
+    fn brand(&mut self, ctx: &egui::Context) {
+        let color = look::readable(self.cfg.panel.accent);
+        if self.icon == Some(color) {
+            return;
+        }
+        self.icon = Some(color);
+        if let Ok(icon) = Icon::from_rgba(logo::pixels(32, color, false), 32, 32) {
+            let _ = self._tray.set_icon(Some(icon));
+        }
+        ctx.send_viewport_cmd(V::Icon(Some(std::sync::Arc::new(egui::IconData {
+            rgba: logo::pixels(64, color, true),
+            width: 64,
+            height: 64,
+        }))));
+        if self.smoke.is_none() && !self.benchmark && std::env::var_os("REWIND_INSTANCE").is_none()
+        {
+            shortcut::follow(color);
+        }
+    }
     fn unbind(&mut self) {
         for h in self.extra.iter_mut().filter_map(Option::take) {
             let _ = self.keys.unregister(h);
@@ -693,20 +725,82 @@ impl App {
         self.extra.clear();
         self.view.unbound = None;
         if self.smoke.is_some() || self.benchmark {
-            self.extra = vec![None; 4];
+            self.extra = vec![None; apply::Action::ALL.len()];
             return;
         }
-        for s in self.cfg.keys() {
+        for action in apply::Action::ALL {
+            let s = self.cfg.key(action).trim();
             let h = s
-                .trim()
                 .parse::<HotKey>()
                 .ok()
                 .filter(|h| self.keys.register(*h).is_ok());
-            if !s.trim().is_empty() && h.is_none() {
-                self.view.unbound = Some(s.trim().replace('+', " + "));
+            if !s.is_empty() && h.is_none() {
+                self.view.unbound = Some(s.replace('+', " + "));
             }
             self.extra.push(h);
         }
+    }
+    fn perform(&mut self, ctx: &egui::Context, action: apply::Action) {
+        use apply::Action::*;
+        match action {
+            Menu => self.toggle(ctx),
+            Pause => self.pause(),
+            Mic => self.toggle_mic(),
+            Save => self.save(ctx, Some(self.cfg.options.last)),
+            SaveShort => self.save(ctx, Some(15)),
+            SaveMinute => self.save(ctx, Some(60)),
+            SaveAll => self.save(ctx, Some(self.cfg.options.seconds)),
+            Screen => self.next_screen(),
+            Folder => self.launch(ctx, self.cfg.options.folder()),
+            Settings => {
+                self.view.closing = None;
+                if !self.visible {
+                    self.reveal(ctx);
+                }
+                self.open_settings();
+                self.peek(ctx);
+            }
+            Trim => {
+                self.view.closing = None;
+                if !self.visible {
+                    self.reveal(ctx);
+                }
+                self.close_settings();
+                self.open_trim();
+            }
+        }
+    }
+    /// The next choice that can really be recorded, announced because nothing else shows it.
+    fn next_screen(&mut self) {
+        let connected = self.live_layout.connected();
+        let choices: Vec<_> = (0..4)
+            .filter(|q| match q {
+                0 | 1 => connected.contains(q) && self.cfg.enabled[*q],
+                _ => connected.len() == 2 && self.cfg.enabled == [true, true],
+            })
+            .collect();
+        let at = choices.iter().position(|q| *q == self.cfg.quick);
+        let Some(next) = choices.get(at.map_or(0, |i| (i + 1) % choices.len())) else {
+            return;
+        };
+        self.cfg.quick = *next;
+        if let Some(p) = &mut self.prefs {
+            p.draft.quick = *next;
+        }
+        self.persist();
+        if self.editor.open {
+            self.select(*next);
+        }
+        let name = match next {
+            2 => crate::language::tr("Оба экрана, два файла", "Both screens, two files"),
+            3 => crate::language::tr("Оба экрана, 32:9", "Both screens, 32:9"),
+            i => &self.live_layout.names[*i],
+        };
+        self.say(
+            crate::language::tr("Экран для записи", "Recorded screen"),
+            name,
+            notify::Tone::Info,
+        );
     }
     fn clear(&mut self) {
         self.editor = Default::default();
@@ -926,7 +1020,9 @@ impl App {
             self.frozen[self.chosen].0.len()
         }
     }
-    fn save(&mut self, ctx: &egui::Context, quick: bool) {
+    /// The last `seconds` of the chosen screen, or the trimmed selection without them.
+    fn save(&mut self, ctx: &egui::Context, seconds: Option<usize>) {
+        let quick = seconds.is_some();
         if self.smoke.is_some() {
             return;
         }
@@ -940,12 +1036,12 @@ impl App {
         if quick && !self.visible {
             self.remember_game();
         }
-        let (parts, wide) = if quick {
+        let (parts, wide) = if let Some(seconds) = seconds {
             quick_parts(
                 self.wanted(),
                 latest(
                     [self.pieces(0), self.pieces(1)],
-                    self.cfg.options.last.min(self.cfg.options.seconds),
+                    seconds.min(self.cfg.options.seconds),
                 ),
             )
         } else {
@@ -1301,14 +1397,12 @@ impl eframe::App for App {
             match event {
                 Event::Health(modes) => self.health(modes),
                 Event::Hot(id) => {
-                    if self.extra[3].is_some_and(|h| h.id() == id) {
-                        self.toggle(ctx)
-                    } else if self.extra[0].is_some_and(|h| h.id() == id) {
-                        self.pause()
-                    } else if self.extra[1].is_some_and(|h| h.id() == id) {
-                        self.save(ctx, true)
-                    } else if self.extra[2].is_some_and(|h| h.id() == id) {
-                        self.toggle_mic();
+                    let hit = self
+                        .extra
+                        .iter()
+                        .position(|h| h.is_some_and(|h| h.id() == id));
+                    if let Some(i) = hit {
+                        self.perform(ctx, apply::Action::ALL[i]);
                     }
                 }
                 Event::HideStartup => {
@@ -1327,16 +1421,9 @@ impl eframe::App for App {
                 }
                 Event::Toggle => self.toggle(ctx),
                 Event::Pause => self.pause(),
-                Event::Quick => self.save(ctx, true),
+                Event::Quick => self.perform(ctx, apply::Action::Save),
                 Event::Exit => self.quit(ctx),
-                Event::OpenPreferences => {
-                    self.view.closing = None;
-                    if !self.visible {
-                        self.reveal(ctx);
-                    }
-                    self.open_settings();
-                    self.peek(ctx);
-                }
+                Event::OpenPreferences => self.perform(ctx, apply::Action::Settings),
                 Event::Space(free) => self.view.space = Some(free),
                 Event::Clips(list) => {
                     self.view.clips = list
@@ -1389,6 +1476,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.brand(ctx);
         // Alt+F4 on the overlay follows the same rule as the tray menu.
         if self.busy && self.exit != Exit::Now && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(V::CancelClose);
@@ -1448,6 +1536,12 @@ fn main() -> eframe::Result {
     if arg("--check-encoders") {
         std::process::exit(hardware_check::run());
     }
+    // Used by the installer build for the entry in installed programs.
+    if arg("--write-icon") {
+        let path = std::env::args().skip_while(|a| a != "--write-icon").nth(1);
+        let done = path.is_some_and(|p| std::fs::write(p, logo::ico(look::VIOLET)).is_ok());
+        std::process::exit(i32::from(!done));
+    }
     if arg("--enable-startup") || arg("--disable-startup") {
         if let Err(e) = startup::set(arg("--enable-startup")) {
             eprintln!("{e}");
@@ -1479,6 +1573,11 @@ fn main() -> eframe::Result {
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("Rewind")
+            .with_icon(egui::IconData {
+                rgba: logo::pixels(64, look::VIOLET, true),
+                width: 64,
+                height: 64,
+            })
             .with_inner_size([1280., 720.])
             .with_transparent(true)
             .with_taskbar(false)

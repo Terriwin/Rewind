@@ -11,6 +11,7 @@ pub const FIELD: C = C::from_rgb(40, 40, 40);
 pub const TRACK: C = C::from_rgb(74, 74, 74);
 pub const INK: C = C::from_rgb(242, 242, 242);
 pub const BLUE: [u8; 3] = [98, 176, 234];
+pub const VIOLET: [u8; 3] = [176, 140, 255];
 pub const WARN: C = C::from_rgb(255, 184, 77);
 pub const REC: C = C::from_rgb(255, 92, 92);
 pub const ROW: f32 = 60.;
@@ -22,7 +23,7 @@ pub const PAD: f32 = 18.;
 // Percent of transparency for whatever is being painted now. Opaque surfaces set it to zero.
 static CLEAR: AtomicU8 = AtomicU8::new(0);
 // The player's colour as 0xRRGGBB, already readable on the dark panel.
-static TINT: AtomicU32 = AtomicU32::new(0x62b0ea);
+static TINT: AtomicU32 = AtomicU32::new(0xb08cff);
 fn luminance(c: [u8; 3]) -> f32 {
     let [r, g, b] = c.map(|v| {
         let v = f32::from(v) / 255.;
@@ -362,6 +363,19 @@ pub fn icon(p: &Painter, center: Pos2, size: f32, icon: Icon, color: C) {
             }
         }
         p.line(at, Stroke::new(1.35, color));
+    }
+}
+/// The filled mark of Rewind.
+pub fn logo(p: &Painter, center: Pos2, size: f32, color: C) {
+    let origin = center - Vec2::splat(size / 2.);
+    let shade = (clear() * 1.5).min(1.);
+    for shape in crate::logo::SHAPE {
+        let points: Vec<_> = shape
+            .iter()
+            .map(|(x, y)| origin + vec2(*x, *y) * (size / 48.))
+            .collect();
+        let edge = Stroke::new(2., C::from_black_alpha((150. * shade) as u8));
+        p.add(egui::Shape::convex_polygon(points, color, edge));
     }
 }
 /// Text that stays readable when the panel behind it is transparent.

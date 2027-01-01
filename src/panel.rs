@@ -90,8 +90,14 @@ impl Default for Design {
         Self {
             right: false,
             clear: 0,
-            accent: look::BLUE,
-            list: vec![Widget::Screen, Widget::Trim, Widget::Audio, Widget::Mic],
+            accent: look::VIOLET,
+            list: vec![
+                Widget::Screen,
+                Widget::Trim,
+                Widget::Audio,
+                Widget::Mic,
+                Widget::Clips,
+            ],
             foot: vec![Widget::Load],
         }
     }
@@ -108,11 +114,14 @@ impl Design {
             });
         }
         self.clear = self.clear.min(100);
-        // An untouched earlier default follows the new one.
-        let mut old = Self::default();
-        old.list.push(Widget::Pause);
-        if (&self.list, &self.foot) == (&old.list, &old.foot) {
-            self.list.pop();
+        // Untouched earlier defaults follow the new one.
+        use Widget::*;
+        let old: [&[Widget]; 2] = [
+            &[Screen, Trim, Audio, Mic, Pause],
+            &[Screen, Trim, Audio, Mic],
+        ];
+        if old.contains(&&self.list[..]) && self.foot == [Load] {
+            self.list = Self::default().list;
         }
     }
     pub fn has(&self, w: Widget) -> bool {
@@ -358,8 +367,18 @@ impl App {
     fn column(&mut self, ui: &mut Ui, main: Rect) {
         let ctx = ui.ctx().clone();
         let live = self.history_seconds();
-        let mut right = bar(ui, "Rewind", "");
-        let at = pos2(main.left() + PAD + 64., main.top() + BAR / 2.);
+        let mut right = bar(ui, "", "");
+        let mark = pos2(main.left() + PAD + 10., main.top() + BAR / 2.);
+        look::logo(ui.painter(), mark, 24., look::accent());
+        look::text(
+            ui.painter(),
+            pos2(main.left() + PAD + 36., mark.y),
+            Align2::LEFT_CENTER,
+            "Rewind",
+            look::semibold(15.),
+            look::INK,
+        );
+        let at = pos2(main.left() + PAD + 100., main.top() + BAR / 2.);
         ui.painter().rect_filled(
             Rect::from_center_size(at + vec2(4., 0.), Vec2::splat(8.)),
             0,
@@ -522,7 +541,7 @@ impl App {
         )
         .clicked()
         {
-            self.save(&ctx, true);
+            self.save(&ctx, Some(last));
         }
         let lengths = self.cfg.options.lengths();
         let width = ui.available_width() / lengths.len() as f32;
@@ -1154,7 +1173,10 @@ impl App {
         }
     }
     /// Hand a file or folder to Windows and get out of its way.
-    fn launch(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+    pub fn launch(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        if path.extension().is_none() {
+            let _ = std::fs::create_dir_all(&path);
+        }
         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
         if self.visible {
             self.toggle(ctx);
@@ -1252,22 +1274,28 @@ pub fn source(ui: &mut Ui, indent: f32, name: &str, level: f32, on: &mut bool) -
 fn widgets_move_between_zones() {
     use Widget::*;
     let mut d = Design::default();
-    d.step(Mic, true);
-    assert_eq!((d.list.len(), &d.foot[..]), (3, &[Mic, Load][..]));
-    d.step(Mic, false);
+    d.step(Clips, true);
+    assert_eq!((d.list.len(), &d.foot[..]), (4, &[Clips, Load][..]));
+    d.step(Clips, false);
     assert_eq!(d, Design::default());
     d.place(Mic, true, 9);
     assert_eq!(d.foot, [Load, Mic]);
     d.place(Screen, false, 1);
-    assert_eq!(d.list, [Trim, Screen, Audio]);
-    d.place(Pause, false, 9);
+    assert_eq!(d.list, [Trim, Screen, Audio, Clips]);
     let own = d.clone();
     d.repair();
     assert_eq!(d, own);
-    let mut old = Design::default();
-    old.list.push(Pause);
-    old.repair();
-    assert_eq!(old, Design::default());
+    for list in [
+        vec![Screen, Trim, Audio, Mic],
+        vec![Screen, Trim, Audio, Mic, Pause],
+    ] {
+        let mut old = Design {
+            list,
+            ..Default::default()
+        };
+        old.repair();
+        assert_eq!(old, Design::default());
+    }
     d.remove(Load);
     assert!(!d.has(Load) && d.has(Mic));
     let mut broken: Design =

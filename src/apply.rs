@@ -2,19 +2,87 @@
 use crate::{App, Settings, language::tr};
 use global_hotkey::hotkey::HotKey;
 
+/// Everything a global shortcut can do. New ones go to the end.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize,
+)]
+pub enum Action {
+    Pause,
+    Save,
+    Mic,
+    Menu,
+    SaveShort,
+    SaveMinute,
+    SaveAll,
+    Trim,
+    Screen,
+    Folder,
+    Settings,
+}
+impl Action {
+    pub const ALL: [Self; 11] = [
+        Self::Pause,
+        Self::Save,
+        Self::Mic,
+        Self::Menu,
+        Self::SaveShort,
+        Self::SaveMinute,
+        Self::SaveAll,
+        Self::Trim,
+        Self::Screen,
+        Self::Folder,
+        Self::Settings,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Menu => tr("Показать или скрыть панель", "Show or hide the panel"),
+            Self::Trim => tr("Открыть обрезку", "Open trimming"),
+            Self::Settings => tr("Открыть настройки", "Open settings"),
+            Self::Folder => tr("Открыть папку клипов", "Open the clip folder"),
+            Self::Save => tr(
+                "Сохранить выбранную длительность",
+                "Save the selected length",
+            ),
+            Self::SaveShort => tr("Сохранить 15 секунд", "Save 15 seconds"),
+            Self::SaveMinute => tr("Сохранить 1 минуту", "Save 1 minute"),
+            Self::SaveAll => tr("Сохранить всю историю", "Save the whole history"),
+            Self::Screen => tr("Переключить экран", "Switch the screen"),
+            Self::Mic => tr(
+                "Включить или выключить микрофон",
+                "Turn the microphone on or off",
+            ),
+            Self::Pause => tr("Включить или выключить откаты", "Turn replays on or off"),
+        }
+    }
+}
 impl Settings {
-    pub fn keys(&self) -> [&str; 4] {
-        [
-            &self.binds[0],
-            &self.binds[1],
-            &self.options.mic_key,
-            &self.options.menu_key,
-        ]
+    pub fn key(&self, action: Action) -> &str {
+        match action {
+            Action::Pause => &self.binds[0],
+            Action::Save => &self.binds[1],
+            Action::Mic => &self.options.mic_key,
+            Action::Menu => &self.options.menu_key,
+            other => self.more_keys.get(&other).map_or("", String::as_str),
+        }
+    }
+    pub fn key_mut(&mut self, action: Action) -> &mut String {
+        match action {
+            Action::Pause => &mut self.binds[0],
+            Action::Save => &mut self.binds[1],
+            Action::Mic => &mut self.options.mic_key,
+            Action::Menu => &mut self.options.menu_key,
+            other => self.more_keys.entry(other).or_default(),
+        }
+    }
+    /// In the order of `Action::ALL`.
+    pub fn keys(&self) -> Vec<&str> {
+        Action::ALL.iter().map(|a| self.key(*a)).collect()
     }
     pub fn checked_keys(&self) -> Result<Vec<Option<HotKey>>, String> {
         let mut keys = vec![];
-        for (i, key) in self.keys().iter().enumerate() {
-            if i != 3 && key.trim().is_empty() {
+        for action in Action::ALL {
+            let key = self.key(action);
+            if action != Action::Menu && key.trim().is_empty() {
                 keys.push(None);
                 continue;
             }
@@ -158,6 +226,13 @@ fn validate_preferences() {
     s.binds[0] = "alt+f9".into();
     assert!(s.validate().is_err());
     s.binds[0] = String::new();
+    *s.key_mut(Action::SaveAll) = "Alt+F9".into();
+    assert!(s.validate().is_err());
+    *s.key_mut(Action::SaveAll) = "Alt+F10".into();
+    s.validate().unwrap();
+    assert_eq!(s.keys().len(), Action::ALL.len());
+    let read: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert_eq!(read.key(Action::SaveAll), "Alt+F10");
     s.options.cbr = true;
     assert!(s.changes_video(&old));
     s.options.seconds = 1201;
@@ -240,7 +315,7 @@ fn profile_apply() {
 
             app.visible = false;
             app.cfg.options.notify = false;
-            app.save(&cc.egui_ctx, true);
+            app.save(&cc.egui_ctx, Some(30));
             assert!(!app.busy && app.queue.is_empty());
             // Return before entering the event loop so no UI or capture is started.
             Err(std::io::Error::other("profile checks completed").into())

@@ -350,7 +350,7 @@ impl App {
         if look::button(&mut child, tr("Сохранить отрезок", "Save part"), true).clicked()
         {
             self.editor.pause();
-            self.save(ui.ctx(), false);
+            self.save(ui.ctx(), None);
         }
     }
     fn controls(&mut self, ui: &mut Ui, n: usize) {
