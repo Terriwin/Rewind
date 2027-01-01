@@ -3,10 +3,15 @@
 param([switch]$TestPath)
 $ErrorActionPreference='Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$code = '{13B01ADD-826E-457E-8D3E-EEE69888AE57}'
-$msi = Join-Path $root 'dist\Rewind-0.12.2-x64.msi'
+$version = [regex]::Match((Get-Content (Join-Path $root 'Cargo.toml') -Raw),'(?m)^version\s*=\s*"([0-9.]+)"').Groups[1].Value
+$msi = Join-Path $root "dist\Rewind-$version-x64.msi"
+$code = [regex]::Match((Get-Content (Join-Path $PSScriptRoot 'build.ps1') -Raw),"'$([regex]::Escape($version))' \{'(\{[0-9A-F-]+\})'\}").Groups[1].Value
+if (!$code) {throw 'Unknown ProductCode'}
+# Windows Installer stores product codes with the digits of each group reversed.
+$hex = $code -replace '[{}-]',''
+$packed = -join (8,4,4,2,2,2,2,2,2,2,2 | ForEach-Object {$at=0} {$part=$hex.Substring($at,$_).ToCharArray(); [array]::Reverse($part); $at+=$_; -join $part})
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$registry = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products\DDA10B31E628E754D8E3EE6E8988EA75\InstallProperties"
+$registry = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products\$packed\InstallProperties"
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Rewind.lnk'
 $installer=New-Object -ComObject WindowsInstaller.Installer
 if (@($installer.RelatedProducts('{0CC8DE02-761A-4164-9281-56A6F10B5E4D}')).Count -or

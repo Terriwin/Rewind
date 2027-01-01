@@ -1,6 +1,7 @@
 [package]
 name = "rewind"
-version = "0.12.2"
+version = "0.13.0"
+description = "Instant replay and recording overlay for Windows"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

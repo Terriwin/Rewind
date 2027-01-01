@@ -102,6 +102,7 @@ impl App {
                     .flatten()
                     .all(|r| r.ring.lock().unwrap().stats().0 >= 2);
                 if ready {
+                    let plain = std::env::args().any(|a| a == "--plain");
                     if std::env::args().any(|a| a == "--one-screen") {
                         let [a, _] = self.live_layout.modes;
                         self.live_layout = crate::display::layout([a, None]);
@@ -109,7 +110,7 @@ impl App {
                     if std::env::args().any(|a| a == "--cover") {
                         self.cover();
                     }
-                    self.view.open = Some(Widget::Screen);
+                    self.view.open = (!plain).then_some(Widget::Screen);
                     self.peek(ctx);
                     if std::env::args().any(|a| a == "--recording") {
                         let folder = std::env::temp_dir().join("rewind-self-test");

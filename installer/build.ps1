@@ -95,6 +95,7 @@ Invoke-MsiMethod $summary Persist
 # Keep the upgrade code and component IDs across releases. Allocate a product ID per version.
 $upgrade='{0CC8DE02-761A-4164-9281-56A6F10B5E4D}'
 $product = switch ($version) {
+    '0.13.0' {'{558573F9-65FC-4D84-A66D-2B27D0CA084F}'}
     '0.12.2' {'{13B01ADD-826E-457E-8D3E-EEE69888AE57}'}
     '0.12.1' {'{1CAE064F-DB98-4ED0-9DC2-718618EEB7BD}'}
     '0.12.0' {'{0384B099-264D-41B5-B4F9-C1871179C263}'}
@@ -155,16 +156,18 @@ $common=@('FindRelatedProducts~~25','LaunchConditions~~100','ValidateProductID~~
 Add-MsiTable InstallExecuteSequence 'Action:s72 Condition:S255 Sequence:I2' Action ($common+@(
     'InstallValidate~~1400','InstallInitialize~~1500','RemoveExistingProducts~OLDERREWIND~1501',
     'ProcessComponents~~1600','UnpublishFeatures~~1800','RemoveRegistryValues~~2600',
-    'RemoveEnvironmentStrings~~3300','RemoveShortcuts~~3200','RemoveFiles~~3500','RemoveFolders~~3600','CreateFolders~~3700',
+    'RemoveEnvironmentStrings~~3300','RemoveShortcuts~~3200','ForgetStartup~REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE~3400','RemoveFiles~~3500','RemoveFolders~~3600','CreateFolders~~3700',
     'InstallFiles~~4000','CreateShortcuts~~4500','WriteRegistryValues~~5000',
     'WriteEnvironmentStrings~~5200','RegisterUser~~6000','RegisterProduct~~6100','PublishFeatures~~6300','PublishProduct~~6400','InstallFinalize~~6600'
 ))
+# Removes the sign-in entry of this copy on uninstall, never during an update. Failure is ignored.
+Add-MsiTable CustomAction 'Action:s72 Type:i2 Source:S72 Target:S255' Action @('ForgetStartup~1106~RewindExe~--disable-startup')
 Add-MsiTable AdminExecuteSequence 'Action:s72 Condition:S255 Sequence:I2' Action @(
     'CostInitialize~~800','FileCost~~900','CostFinalize~~1000','InstallValidate~~1400','InstallInitialize~~1500','InstallAdminPackage~~3900','InstallFiles~~4000','InstallFinalize~~6600'
 )
 Add-MsiTable AdminUISequence 'Action:s72 Condition:S255 Sequence:I2' Action @('CostInitialize~~800','FileCost~~900','CostFinalize~~1000','ExecuteAction~~1300')
 
-# All controls are native MSI controls. No executable custom actions, no Run entry at setup.
+# All controls are native MSI controls. No Run entry at setup.
 Add-MsiTable TextStyle 'TextStyle:s72 FaceName:s32 Size:i2 Color:I4 StyleBits:I2' TextStyle @(
     'Normal~Segoe UI~9~3289650~0','Title~Segoe UI~16~1513239~1','Lead~Segoe UI~10~2368548~1'
 )

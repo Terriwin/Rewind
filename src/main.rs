@@ -497,6 +497,7 @@ impl App {
         }));
         let keys = GlobalHotKeyManager::new()?;
         let mut trouble = None;
+        let mut first = false;
         let (c, t) = (ctx.clone(), tx.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state == HotKeyState::Pressed {
@@ -525,15 +526,16 @@ impl App {
             }
         } else {
             // Only a real installation registers itself, and only the very first time.
-            let first = profile::portable_dir().is_none()
-                && std::env::var_os("REWIND_INSTANCE").is_none()
-                && !profile::path().exists();
+            first = !profile::path().exists();
+            let register = first
+                && profile::portable_dir().is_none()
+                && std::env::var_os("REWIND_INSTANCE").is_none();
             match profile::open() {
                 Ok((mut cfg, recovered)) => {
+                    if register && startup::set(true).is_err() {
+                        journal::write("startup registration failed");
+                    }
                     if first {
-                        if startup::set(true).is_err() {
-                            journal::write("startup registration failed");
-                        }
                         let _ = cfg.save();
                     }
                     if !recovered && cfg.options.record_on_start {
@@ -659,6 +661,20 @@ impl App {
         a.restart();
         if let Some((title, detail)) = trouble {
             a.warn(title, detail);
+        } else if first && a.capturing() {
+            // Nobody should find out later that recording starts by itself.
+            a.say(
+                crate::language::tr("Идёт запись экрана и звука", "Recording screen and audio"),
+                if a.cfg.sound.mic {
+                    crate::language::tr(
+                        "Только в память, микрофон включён",
+                        "In memory only, microphone is on",
+                    )
+                } else {
+                    crate::language::tr("Только в память", "In memory only")
+                },
+                notify::Tone::Info,
+            );
         }
         if a.smoke.is_none() && !a.benchmark {
             a.rescue(&ctx);

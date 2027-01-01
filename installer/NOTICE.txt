@@ -1,9 +1,8 @@
 Rewind | Windows x64 | GPL-3.0-or-later. See LICENSE.txt.
-Local build. Rewind sources and packaging scripts are in the Rewind project.
+Rewind sources and packaging scripts: https://github.com/Terriwin/Rewind
 
 The separate FFmpeg executable is Gyan's 9.1 full build, GPL v3 or later.
 See FFmpeg.txt for configuration, project and source revision.
 https://www.gyan.dev/ffmpeg/builds/
 https://ffmpeg.org/legal.html
-No GPU drivers are included. Before public distribution, supply corresponding
-sources and notices for the exact build and all applicable dependencies.
+No GPU drivers are included.
