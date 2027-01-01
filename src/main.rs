@@ -845,6 +845,13 @@ impl App {
             .filter(|c| !c.0.is_empty())
             .collect()
     }
+    /// The chosen screen, or the other one when the chosen has nothing recorded.
+    fn wanted(&self) -> usize {
+        match self.cfg.quick {
+            i @ 0..2 if self.pieces(i).is_empty() && !self.pieces(1 - i).is_empty() => 1 - i,
+            i => i,
+        }
+    }
     fn clips(&self) -> &[Clip; 2] {
         if self.chosen >= 2 {
             &self.paired
@@ -934,7 +941,7 @@ impl App {
         }
         let (parts, wide) = if quick {
             quick_parts(
-                self.cfg.quick,
+                self.wanted(),
                 latest(
                     [self.pieces(0), self.pieces(1)],
                     self.cfg.options.last.min(self.cfg.options.seconds),
@@ -977,17 +984,20 @@ impl App {
         } else {
             (self.start % 10, (10 - self.end % 10) % 10)
         };
-        let note = if !quick || self.cfg.quick < 2 {
+        let note = if !quick || self.live_layout.connected().len() == 1 {
             None
         } else if let Some(only) = [0, 1]
             .into_iter()
             .find(|i| parts.iter().all(|(s, _)| s == i))
         {
-            Some(tr_format!(
-                "Сохранён только экран {}",
-                "Saved screen {} only",
-                only + 1
-            ))
+            // Said only when the clip differs from what was chosen.
+            (self.cfg.quick != only).then(|| {
+                tr_format!(
+                    "Сохранён {} экран",
+                    "Saved the {} screen",
+                    self.live_layout.names[only].to_lowercase()
+                )
+            })
         } else if self.cfg.quick == 3 && !wide {
             Some(
                 crate::language::tr(

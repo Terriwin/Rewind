@@ -790,6 +790,7 @@ impl App {
             Widget::Screen => {
                 let q = self.cfg.quick;
                 let sub = match q {
+                    _ if self.live_layout.connected().len() == 1 => "",
                     0 | 1 => self.live_layout.names[q].as_str(),
                     2 => tr("Оба экрана, два файла", "Both screens, two files"),
                     _ => tr("Оба экрана, 32:9", "Both screens, 32:9"),
@@ -848,10 +849,12 @@ impl App {
     fn screens(&mut self, ui: &mut Ui) {
         let left = PAD + 36.;
         let size = vec2((ui.available_width() - left - PAD - 4.) / 2., 80.);
+        let connected = self.live_layout.connected();
+        let pair = connected.len() > 1;
         let mut pick = None;
         ui.horizontal(|ui| {
             ui.add_space(left);
-            for (n, i) in self.live_layout.order.into_iter().enumerate() {
+            for (n, i) in connected.into_iter().enumerate() {
                 if n > 0 {
                     ui.add_space(4.);
                 }
@@ -883,7 +886,7 @@ impl App {
                         size.x - 8.,
                     );
                 }
-                let on = self.cfg.quick == i || self.cfg.quick >= 2;
+                let on = self.cfg.quick == i || self.cfg.quick >= 2 || !pair;
                 if on || r.hovered() || r.has_focus() {
                     ui.painter().rect_stroke(
                         shot,
@@ -906,16 +909,18 @@ impl App {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.add_space(left);
-            ui.add_enabled_ui(self.cfg.enabled == [true, true], |ui| {
-                for (i, name) in [(2, tr("Два файла", "Two files")), (3, "32:9")] {
-                    if look::tab(ui, size.x, name, self.cfg.quick == i).clicked() {
-                        pick = Some(i);
+        if pair {
+            ui.horizontal(|ui| {
+                ui.add_space(left);
+                ui.add_enabled_ui(self.cfg.enabled == [true, true], |ui| {
+                    for (i, name) in [(2, tr("Два файла", "Two files")), (3, "32:9")] {
+                        if look::tab(ui, size.x, name, self.cfg.quick == i).clicked() {
+                            pick = Some(i);
+                        }
                     }
-                }
+                });
             });
-        });
+        }
         ui.add_space(12.);
         if let Some(i) = pick {
             self.cfg.quick = i;

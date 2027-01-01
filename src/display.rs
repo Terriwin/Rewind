@@ -38,8 +38,7 @@ pub fn try_modes() -> windows::core::Result<[Option<Mode>; 2]> {
             core::Interface,
         };
         let factory = CreateDXGIFactory1::<IDXGIFactory1>()?;
-        let mut found = [None; 2];
-        let mut next = 0;
+        let mut found = Vec::new();
         for adapter in 0..32 {
             let a = match factory.EnumAdapters1(adapter) {
                 Ok(a) => a,
@@ -66,7 +65,7 @@ pub fn try_modes() -> windows::core::Result<[Option<Mode>; 2]> {
                     ENUM_CURRENT_SETTINGS,
                     &mut dm,
                 );
-                found[next] = Some(Mode {
+                found.push(Mode {
                     adapter,
                     output: i,
                     device: d.DeviceName,
@@ -83,14 +82,24 @@ pub fn try_modes() -> windows::core::Result<[Option<Mode>; 2]> {
                         .ok()
                         .map(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
                 });
-                next += 1;
-                if next == found.len() {
-                    return Ok(found);
-                }
             }
         }
-        Ok(found)
+        Ok(assign(&found))
     }
+}
+/// The first place always belongs to the Windows primary display, the second to the
+/// next one. Settings keep their meaning when Windows numbers the displays differently.
+fn assign(found: &[Mode]) -> [Option<Mode>; 2] {
+    let main = found
+        .iter()
+        .position(|m| m.rect[..2] == [0, 0])
+        .unwrap_or(0);
+    let other = found
+        .iter()
+        .enumerate()
+        .find(|(i, _)| *i != main)
+        .map(|(_, m)| *m);
+    [found.get(main).copied(), other]
 }
 #[test]
 #[ignore = "Read current Windows display modes"]
@@ -121,10 +130,8 @@ pub fn layout(modes: [Option<Mode>; 2]) -> Layout {
         .position(|m| m.is_some_and(|d| d.rect[..2] == [0, 0]))
         .or_else(|| modes.iter().position(Option::is_some))
         .unwrap_or_default();
-    let mut names = [
-        tr("Экран 1", "Screen 1").to_owned(),
-        tr("Экран 2", "Screen 2").to_owned(),
-    ];
+    let mut names = [(); 2].map(|_| tr("Дополнительный", "Secondary").to_owned());
+    names[primary] = tr("Основной", "Primary").into();
     let mut order = [0, 1];
     if let [Some(a), Some(b)] = modes {
         // Stacked displays may have different widths and left edges.
@@ -133,24 +140,8 @@ pub fn layout(modes: [Option<Mode>; 2]) -> Layout {
         if a.rect[axis] > b.rect[axis] {
             order.swap(0, 1);
         }
-        let [first, second] = order;
-        names[first] = if stacked {
-            tr("Верхний", "Top")
-        } else {
-            tr("Левый", "Left")
-        }
-        .into();
-        names[second] = if stacked {
-            tr("Нижний", "Bottom")
-        } else {
-            tr("Правый", "Right")
-        }
-        .into();
     } else if primary == 1 {
         order.swap(0, 1);
-    }
-    if modes[primary].is_some() {
-        names[primary].push_str(tr(" · основной", " · primary"));
     }
     Layout {
         order,
@@ -160,6 +151,19 @@ pub fn layout(modes: [Option<Mode>; 2]) -> Layout {
     }
 }
 impl Layout {
+    /// Connected displays from left to right. Without any, both stay listed.
+    pub fn connected(&self) -> Vec<usize> {
+        let list: Vec<_> = self
+            .order
+            .into_iter()
+            .filter(|i| self.modes[*i].is_some())
+            .collect();
+        if list.is_empty() {
+            self.order.to_vec()
+        } else {
+            list
+        }
+    }
     pub fn description(&self, i: usize) -> String {
         let Some(m) = self.modes[i] else {
             return crate::language::tr("Нет подключения", "Disconnected").into();
@@ -213,6 +217,16 @@ fn topology() {
     assert_eq!(layout([None, main]).order, [1, 0]);
     assert_eq!(layout([left, main]).primary, 1);
     assert_eq!(layout([None, None]).primary, 0);
+    // One, two and three displays in any Windows order.
+    let [m, l, u] = [main, left, upper].map(Option::unwrap);
+    assert_eq!(assign(&[]), [None, None]);
+    assert_eq!(assign(&[m]), [main, None]);
+    assert_eq!(assign(&[l, m]), [main, left]);
+    assert_eq!(assign(&[l, u, m]), [main, left]);
+    assert_eq!(layout([main, None]).connected(), [0]);
+    assert_eq!(layout([main, left]).connected(), [1, 0]);
+    assert_eq!(layout([None, None]).connected().len(), 2);
+    assert_eq!(layout([main, left]).names[0], "Основной");
 }
 #[test]
 fn windows_layout() {

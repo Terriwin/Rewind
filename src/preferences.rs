@@ -288,8 +288,16 @@ impl Prefs {
             .support
             .codecs(self.draft.options.cbr, self.draft.options.backend);
         let cfg = &mut self.draft;
-        for i in screens.order {
-            op(ui, &screens.names[i], &screens.description(i), |ui| {
+        let mut connected = screens.connected();
+        // The primary display comes first here, whatever side it stands on.
+        connected.sort_by_key(|i| *i != screens.primary);
+        for &i in &connected {
+            let name = if connected.len() == 1 {
+                tr("Экран", "Screen")
+            } else {
+                &screens.names[i]
+            };
+            op(ui, name, &screens.description(i), |ui| {
                 ui.push_id(i, |ui| {
                     look::switch(ui, &mut cfg.enabled[i]);
                     ui.add_space(8.);
@@ -329,7 +337,7 @@ impl Prefs {
             );
         });
         if cfg.options.cbr {
-            for i in screens.order {
+            for i in connected {
                 if !cfg.enabled[i] {
                     continue;
                 }

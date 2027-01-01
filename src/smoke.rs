@@ -99,6 +99,10 @@ impl App {
                     .flatten()
                     .all(|r| r.ring.lock().unwrap().stats().0 >= 2);
                 if ready {
+                    if std::env::args().any(|a| a == "--one-screen") {
+                        let [a, _] = self.live_layout.modes;
+                        self.live_layout = crate::display::layout([a, None]);
+                    }
                     if std::env::args().any(|a| a == "--cover") {
                         self.cover();
                     }
