@@ -192,12 +192,18 @@ impl App {
                     let p = self.prefs.as_mut().unwrap();
                     p.page = page;
                     if page == 4 {
+                        // The preview must load its own picture.
+                        self.thumbs = Default::default();
+                        self.view.peeked = None;
                         p.draft.panel.clear = 40;
                         if std::env::args().any(|a| a == "--tint") {
                             p.draft.panel.accent = [255, 145, 77];
                         }
                     }
                 } else {
+                    if page == 4 && self.thumbs.iter().all(Option::is_none) {
+                        return false;
+                    }
                     s.shoot(ctx, &format!("settings-{page}"));
                 }
             }

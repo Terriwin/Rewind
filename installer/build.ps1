@@ -95,6 +95,7 @@ Invoke-MsiMethod $summary Persist
 # Keep the upgrade code and component IDs across releases. Allocate a product ID per version.
 $upgrade='{0CC8DE02-761A-4164-9281-56A6F10B5E4D}'
 $product = switch ($version) {
+    '0.12.2' {'{13B01ADD-826E-457E-8D3E-EEE69888AE57}'}
     '0.12.1' {'{1CAE064F-DB98-4ED0-9DC2-718618EEB7BD}'}
     '0.12.0' {'{0384B099-264D-41B5-B4F9-C1871179C263}'}
     '0.11.1' {'{D0FDE8EB-A4C5-40A4-A1D3-7BEAE104CBA5}'}

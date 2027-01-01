@@ -849,6 +849,7 @@ impl App {
     fn restart(&mut self) {
         self.clear();
         self.thumbs = Default::default();
+        self.view.peeked = None;
         self.generation += 1;
         self.rec = Default::default();
         self.engine = None;
@@ -1595,6 +1596,7 @@ impl App {
         self.view.drag = None;
         self.editor.pause();
         self.thumbs = Default::default();
+        self.view.peeked = None;
         self.generation += 1;
         if self
             .prefs

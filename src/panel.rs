@@ -174,6 +174,8 @@ pub struct View {
     pub closing: Option<(Instant, bool)>,
     pub flash: Option<Instant>,
     pub space: Option<u64>,
+    /// When pictures of the displays were last asked for.
+    pub peeked: Option<Instant>,
     pub unbound: Option<String>,
     pub clips: Vec<(std::path::PathBuf, u64, egui::TextureHandle)>,
     pub foot_height: f32,
@@ -1254,6 +1256,7 @@ impl App {
     }
     /// Current picture of each display for the screen widget.
     pub fn peek(&mut self, ctx: &egui::Context) {
+        self.view.peeked = Some(Instant::now());
         self.generation += 1;
         for i in 0..2 {
             let clip = self.clip(i).last(1);

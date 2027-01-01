@@ -856,16 +856,13 @@ fn preview(ui: &Ui, rect: Rect, d: &Design, shot: Option<&egui::TextureHandle>) 
             C::WHITE,
         );
     } else {
-        // Light and dark bands stand in for a game until a frame is available.
-        for i in 0..8 {
-            let w = rect.width() / 8.;
-            let shade = [30, 90, 200, 120, 60, 230, 150, 40][i];
-            p.rect_filled(
-                Rect::from_min_size(rect.min + vec2(w * i as f32, 0.), vec2(w, rect.height())),
-                0,
-                C::from_rgb(shade / 2, shade, (shade / 4 * 3).saturating_add(40)),
-            );
-        }
+        // No frame yet, or replays are off.
+        p.rect_filled(rect, 0, look::TRACK);
+        let free = pos2(
+            rect.center().x + if d.right { -125. } else { 125. },
+            rect.center().y,
+        );
+        look::logo(&p, free, 84., C::from_white_alpha(40));
     }
     look::set_clear(d.clear);
     let mut side = rect;
@@ -1031,6 +1028,13 @@ impl App {
                     }
                     3 => capture = p.shortcuts(ui),
                     4 => {
+                        // However the page was reached, a picture belongs here.
+                        let asked = self.view.peeked;
+                        if self.thumbs.iter().all(Option::is_none)
+                            && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(3))
+                        {
+                            self.peek(&ctx);
+                        }
                         let i = self.cfg.quick.min(1);
                         let shot = self.thumbs[i].as_ref().or(self.thumbs[1 - i].as_ref());
                         widgets = p.panel(ui, shot);

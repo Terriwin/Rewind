@@ -41,10 +41,7 @@ impl Action {
             Self::Trim => tr("Открыть обрезку", "Open trimming"),
             Self::Settings => tr("Открыть настройки", "Open settings"),
             Self::Folder => tr("Открыть папку клипов", "Open the clip folder"),
-            Self::Save => tr(
-                "Сохранить выбранную длительность",
-                "Save the selected length",
-            ),
+            Self::Save => tr("Сохранить откат", "Save replay"),
             Self::Record => tr("Начать или остановить запись", "Start or stop recording"),
             Self::SaveShort => tr("Сохранить 15 секунд", "Save 15 seconds"),
             Self::SaveMinute => tr("Сохранить 1 минуту", "Save 1 minute"),
